@@ -4,6 +4,7 @@
 import SwiftUI
 import CoreBluetooth
 import UIKit
+import CryptoKit
 
 private enum BridgeUUID {
     static let service = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001000")
@@ -32,6 +33,9 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     private var titleCharacteristic: CBCharacteristic?
     private var artistCharacteristic: CBCharacteristic?
     private var pendingJPEG: Data?
+    private var networkTask: URLSessionDataTask?
+    private var pendingLookupKey = ""
+    private var cacheKey = ""
 
     override init() {
         super.init()
@@ -75,6 +79,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     func connectNewDisplay() {
         guard central.state == .poweredOn else { return }
         lookupWork?.cancel()
+        networkTask?.cancel()
         lookupID += 1
         let old = peripheral
         peripheral = nil
@@ -232,10 +237,13 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
     private func scheduleLookup() {
         lookupWork?.cancel()
+        lookupID += 1
+        networkTask?.cancel()
+        pendingJPEG = nil
         guard !title.isEmpty, !artist.isEmpty else { return }
         let work = DispatchWorkItem { [weak self] in self?.findCover() }
         lookupWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: work)
     }
 
     // Can also be called from the manual Search button for debugging.
@@ -245,9 +253,20 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             return
         }
         lookupID += 1
+        networkTask?.cancel()
+        pendingJPEG = nil
         let id = lookupID
         cover = nil
         matchedSong = ""
+        let key = clean(title) + "\n" + clean(artist)
+        cacheKey = key
+        if let data = readCache(key), let image = UIImage(data: data) {
+            cover = image
+            matchedSong = title + " — " + artist
+            status = "Cached artwork"
+            sendJPEG(data)
+            return
+        }
         status = "Searching for album artwork..."
         queryArtwork(country: "US", id: id)
     }
@@ -262,7 +281,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             URLQueryItem(name: "country", value: country)
         ]
         guard let endpoint = url.url else { return }
-        URLSession.shared.dataTask(with: endpoint) { [weak self] data, response, error in
+        networkTask = URLSession.shared.dataTask(with: endpoint) { [weak self] data, response, error in
             guard let self = self else { return }
             guard let data = data,
                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -295,7 +314,8 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                     self.status = "No confident match found (US/VN catalogs)"
                 }
             }
-        }.resume()
+        }
+        networkTask?.resume()
     }
 
     private func clean(_ s: String) -> String {
@@ -305,7 +325,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
     private func downloadCover(_ url: URL, id: Int) {
         status = "Downloading matched cover on iPhone..."
-        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+        networkTask = URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
             guard let self = self, let data = data, let original = UIImage(data: data) else {
                 DispatchQueue.main.async { if id == self?.lookupID { self?.status = "Artwork download failed" } }
                 return
@@ -324,18 +344,51 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             DispatchQueue.main.async {
                 guard id == self.lookupID else { return }
                 self.cover = small
+                self.writeCache(jpeg, key: self.cacheKey)
                 self.sendJPEG(jpeg)
             }
-        }.resume()
+        }
+        networkTask?.resume()
+    }
+
+    private func cacheDirectory() -> URL? {
+        guard let root = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let dir = root.appendingPathComponent("VinylArtwork", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
+        return dir
+    }
+    private func cacheURL(_ key: String) -> URL? {
+        let name = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        return cacheDirectory()?.appendingPathComponent(name + ".jpg")
+    }
+    private func readCache(_ key: String) -> Data? {
+        guard let url = cacheURL(key), let data = try? Data(contentsOf: url), data.count <= 30000 else { return nil }
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        return data
+    }
+    private func writeCache(_ data: Data, key: String) {
+        guard let url = cacheURL(key) else { return }
+        try? data.write(to: url, options: .atomic)
+        guard let dir = cacheDirectory(), let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
+        if files.count > 600 {
+            let sorted = files.sorted { a,b in
+                let ad = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let bd = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return ad < bd
+            }
+            for old in sorted.prefix(files.count - 600) { try? FileManager.default.removeItem(at: old) }
+        }
     }
 
     private func fitJPEG(_ image: UIImage) -> Data? {
+        var fallback: Data?
         for quality: CGFloat in [0.82, 0.70, 0.58, 0.46, 0.34, 0.22, 0.12, 0.05] {
             if let data = image.jpegData(compressionQuality: quality), data.count <= 30000 {
-                return data
+                if fallback == nil { fallback = data }
+                if data.count <= 12000 { return data }
             }
         }
-        return nil
+        return fallback
     }
 
     func sendTestArtwork() {
@@ -385,7 +438,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         packetQueue.append(start)
 
         let maxPacket = peripheral.maximumWriteValueLength(for: .withResponse)
-        let bytesPerChunk = max(1, min(180, maxPacket - 1))
+        let bytesPerChunk = max(1, min(244, maxPacket - 1))
         var offset = 0
         while offset < jpeg.count {
             let end = min(offset + bytesPerChunk, jpeg.count)
@@ -435,7 +488,7 @@ struct ContentView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                Text("S3 Music Artwork v2")
+                Text("S3 Vinyl Artwork v3")
                     .font(.largeTitle.bold())
                 Text(bridge.status)
                     .font(.subheadline)
