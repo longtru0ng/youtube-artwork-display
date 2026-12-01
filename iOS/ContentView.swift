@@ -11,6 +11,8 @@ private enum BridgeUUID {
     static let title   = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001001")
     static let artist  = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001002")
     static let artwork = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001003")
+    static let cache = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001004")
+    static let ack = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001005")
 }
 
 final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
@@ -33,8 +35,23 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     private var titleCharacteristic: CBCharacteristic?
     private var artistCharacteristic: CBCharacteristic?
     private var pendingJPEG: Data?
+    private var pendingKey: UInt64 = 0
+    private var cacheCharacteristic: CBCharacteristic?
+    private var ackCharacteristic: CBCharacteristic?
+    private var displayCacheKey: UInt64 = 0
+    private var displayCacheHit = false
+    private var fastTransfer = false
+    private var fastNoResponse = false
+    private var activeKey: UInt64 = 0
+    private var transferToken: UInt16 = 0
+    private var activeJPEG: Data?
+    private var ackResult: Bool?
+    private var ackTimeout: DispatchWorkItem?
+    private var retried = false
+    private var transferStart = Date()
+    private var connectedArtworkReady = false
+    @Published var cacheStatus = "Display cache not checked"
     private var networkTask: URLSessionDataTask?
-    private var pendingLookupKey = ""
     private var cacheKey = ""
 
     override init() {
@@ -86,8 +103,13 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         artworkCharacteristic = nil
         titleCharacteristic = nil
         artistCharacteristic = nil
-        packetQueue = []
-        pendingJPEG = nil
+        resetTransfer()
+        cacheCharacteristic = nil
+        ackCharacteristic = nil
+        displayCacheKey = 0
+        displayCacheHit = false
+        connectedArtworkReady = false
+        cacheStatus = "Display cache not checked"
         isConnected = false
         title = ""
         artist = ""
@@ -150,6 +172,10 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         titleCharacteristic = nil
         artistCharacteristic = nil
         isConnected = false
+        resetTransfer()
+        cacheCharacteristic = nil
+        ackCharacteristic = nil
+        connectedArtworkReady = false
         scan()
     }
 
@@ -162,8 +188,15 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         titleCharacteristic = nil
         artistCharacteristic = nil
         isConnected = false
-        packetQueue = []
-        pendingJPEG = nil
+        resetTransfer()
+        cacheCharacteristic = nil
+        ackCharacteristic = nil
+        displayCacheKey = 0
+        displayCacheHit = false
+        connectedArtworkReady = false
+        lookupWork?.cancel()
+        networkTask?.cancel()
+        lookupID += 1
         if central.state == .poweredOn {
             status = "Reconnecting to ESP32..."
             self.peripheral = peripheral
@@ -178,7 +211,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             status = "Bridge service not found"
             return
         }
-        peripheral.discoverCharacteristics([BridgeUUID.title, BridgeUUID.artist, BridgeUUID.artwork], for: service)
+        peripheral.discoverCharacteristics([BridgeUUID.title, BridgeUUID.artist, BridgeUUID.artwork, BridgeUUID.cache, BridgeUUID.ack], for: service)
     }
 
     func peripheral(_ peripheral: CBPeripheral,
@@ -198,14 +231,47 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             if characteristic.uuid == BridgeUUID.artwork {
                 artworkCharacteristic = characteristic
             }
+            if characteristic.uuid == BridgeUUID.cache {
+                cacheCharacteristic = characteristic
+                peripheral.setNotifyValue(true, for: characteristic)
+                peripheral.readValue(for: characteristic)
+            }
+            if characteristic.uuid == BridgeUUID.ack {
+                ackCharacteristic = characteristic
+                peripheral.setNotifyValue(true, for: characteristic)
+            }
         }
+        connectedArtworkReady = artworkCharacteristic != nil
         status = artworkCharacteristic == nil ? "Artwork characteristic missing" : "Ready — play YouTube Music"
+        scheduleLookup()
     }
 
     func peripheral(_ peripheral: CBPeripheral,
                     didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard error == nil, let bytes = characteristic.value,
-              let value = String(data: bytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+        guard self.peripheral?.identifier == peripheral.identifier, error == nil, let bytes = characteristic.value else { return }
+        if characteristic.uuid == BridgeUUID.cache {
+            guard bytes.count == 9 else { return }
+            displayCacheKey = readLE(bytes, offset: 1, count: 8)
+            displayCacheHit = bytes[0] == 1
+            cacheStatus = displayCacheHit ? "Display cache HIT" : "Display cache MISS"
+            if displayCacheHit && displayCacheKey != 0 && displayCacheKey == trackKey() {
+                lookupWork?.cancel()
+                networkTask?.cancel()
+                lookupID += 1
+                pendingJPEG = nil
+                status = "Artwork already on display"
+            }
+            return
+        }
+        if characteristic.uuid == BridgeUUID.ack {
+            guard bytes.count == 11, fastTransfer, !packetQueue.isEmpty,
+                  readLE(bytes, offset: 1, count: 8) == activeKey,
+                  readLE(bytes, offset: 9, count: 2) == UInt64(transferToken) else { return }
+            ackResult = bytes[0] == 1
+            if packetIndex >= packetQueue.count { completeFastTransfer() }
+            return
+        }
+        guard let value = String(data: bytes, encoding: .utf8)?.trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n\u{000B}\u{000C}")) else { return }
         if characteristic.uuid == BridgeUUID.title {
             if title != value {
                 title = value
@@ -228,6 +294,8 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             lastBLEUpdate = "Notification setup failed: \(error.localizedDescription)"
             return
         }
+        if characteristic.uuid == BridgeUUID.ack { if characteristic.isNotifying { scheduleLookup() }; return }
+        if characteristic.uuid == BridgeUUID.cache { if characteristic.isNotifying { peripheral.readValue(for: characteristic) }; return }
         if characteristic.isNotifying {
             lastBLEUpdate = "Subscribed to BLE song updates"
             // A song may already be playing when the companion app connects.
@@ -240,10 +308,10 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         lookupID += 1
         networkTask?.cancel()
         pendingJPEG = nil
-        guard !title.isEmpty, !artist.isEmpty else { return }
+        guard connectedArtworkReady, !title.isEmpty, !artist.isEmpty else { return }
         let work = DispatchWorkItem { [weak self] in self?.findCover() }
         lookupWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
     // Can also be called from the manual Search button for debugging.
@@ -260,6 +328,12 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         matchedSong = ""
         let key = clean(title) + "\n" + clean(artist)
         cacheKey = key
+        if displayCacheHit && displayCacheKey != 0 && displayCacheKey == trackKey() {
+            if let data = readCache(key) { cover = UIImage(data: data) }
+            matchedSong = title + " — " + artist
+            status = "Artwork already on display — no Bluetooth transfer"
+            return
+        }
         if let data = readCache(key), let image = UIImage(data: data) {
             cover = image
             matchedSong = title + " — " + artist
@@ -305,7 +379,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 }
                 if let best = best,
                    let address = best["artworkUrl100"] as? String,
-                   let imageURL = URL(string: address.replacingOccurrences(of: "100x100bb", with: "300x300bb")) {
+                   let imageURL = URL(string: address.replacingOccurrences(of: "100x100bb", with: "200x200bb")) {
                     self.matchedSong = "\(best["trackName"] as? String ?? "") — \(best["artistName"] as? String ?? "")"
                     self.downloadCover(imageURL, id: id)
                 } else if country == "US" {
@@ -331,7 +405,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 return
             }
             // Match the JC3248 artwork area, in actual pixels (not Retina points).
-            let size = CGSize(width: 300, height: 300)
+            let size = CGSize(width: 160, height: 160)
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1
             format.opaque = true
@@ -353,7 +427,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
     private func cacheDirectory() -> URL? {
         guard let root = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
-        let dir = root.appendingPathComponent("VinylArtwork", isDirectory: true)
+        let dir = root.appendingPathComponent("VinylArtwork160_v5", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
         return dir
     }
@@ -385,7 +459,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         for quality: CGFloat in [0.82, 0.70, 0.58, 0.46, 0.34, 0.22, 0.12, 0.05] {
             if let data = image.jpegData(compressionQuality: quality), data.count <= 30000 {
                 if fallback == nil { fallback = data }
-                if data.count <= 12000 { return data }
+                if data.count <= 6000 { return data }
             }
         }
         return fallback
@@ -393,6 +467,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
     func sendTestArtwork() {
         lookupWork?.cancel()
+        networkTask?.cancel()
         lookupID += 1
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
@@ -411,75 +486,189 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             ("BLE TEST" as NSString).draw(in: CGRect(x: 36, y: 130, width: 228, height: 50), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 34), .foregroundColor: UIColor.white, .paragraphStyle: paragraph])
         }
         cover = image
-        if let jpeg = fitJPEG(image) { sendJPEG(jpeg) }
+        if let jpeg = fitJPEG(image) { sendJPEG(jpeg, key: 0) }
     }
 
-    private func sendJPEG(_ jpeg: Data) {
-        guard let peripheral = peripheral,
-              let characteristic = artworkCharacteristic else {
+    // Exact byte-compatible FNV-1a with the ESP32. No locale-dependent normalization.
+    private func trackKey() -> UInt64 {
+        let trim = CharacterSet(charactersIn: " \t\r\n\u{000B}\u{000C}")
+        let t = title.trimmingCharacters(in: trim)
+        let a = artist.trimmingCharacters(in: trim)
+        guard !t.isEmpty, !a.isEmpty else { return 0 }
+        var h: UInt64 = 14695981039346656037
+        for b in Array(t.utf8) + [0] + Array(a.utf8) { h = (h ^ UInt64(b)) &* 1099511628211 }
+        return h == 0 ? 1 : h
+    }
+
+    private func appendLE(_ value: UInt64, count: Int, to data: inout Data) {
+        for i in 0..<count { data.append(UInt8(truncatingIfNeeded: value >> (i * 8))) }
+    }
+
+    private func readLE(_ data: Data, offset: Int, count: Int) -> UInt64 {
+        var result: UInt64 = 0
+        for i in 0..<count { result |= UInt64(data[offset+i]) << (8*i) }
+        return result
+    }
+
+    private func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xffffffff
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 { crc = (crc >> 1) ^ ((crc & 1) != 0 ? 0xedb88320 : 0) }
+        }
+        return ~crc
+    }
+
+    private func resetTransfer() {
+        ackTimeout?.cancel()
+        packetQueue = []
+        packetIndex = 0
+        pendingJPEG = nil
+        activeJPEG = nil
+        ackResult = nil
+        fastTransfer = false
+    }
+
+    private func sendJPEG(_ jpeg: Data, key: UInt64? = nil) {
+        let k = key ?? trackKey()
+        guard peripheral != nil, artworkCharacteristic != nil else {
             status = "Cover found. Connect ESP32 to send it."
             return
         }
-        guard jpeg.count <= 30000 else {
-            status = "Cover too large (\(jpeg.count) bytes)"
+        guard jpeg.count >= 4, jpeg.count <= 30000 else {
+            status = "JPEG size not supported"
+            return
+        }
+        if k != 0 && displayCacheHit && displayCacheKey == k {
+            status = "Artwork already on display"
             return
         }
         if !packetQueue.isEmpty {
             pendingJPEG = jpeg
+            pendingKey = k
             return
         }
+        retried = false
+        beginTransfer(jpeg, key: k, reliable: false)
+    }
+
+    private func beginTransfer(_ jpeg: Data, key: UInt64, reliable: Bool) {
+        guard let p = peripheral, let ch = artworkCharacteristic else { return }
+        ackTimeout?.cancel()
+        activeJPEG = jpeg
+        activeKey = key
+        artworkBytes = jpeg.count
+        transferStart = Date()
         packetQueue = []
         packetIndex = 0
-        artworkBytes = jpeg.count
-
-        var start = Data([0x01])
-        var lengthLE = UInt32(jpeg.count).littleEndian
-        withUnsafeBytes(of: &lengthLE) { start.append(contentsOf: $0) }
+        ackResult = nil
+        fastTransfer = ackCharacteristic?.isNotifying == true
+        fastNoResponse = fastTransfer && ch.properties.contains(.writeWithoutResponse) && !reliable
+        // Acknowledged START/FINISH; flow-controlled unacknowledged data; explicit CRC result.
+        var start = Data([fastTransfer ? 0x11 : 0x01])
+        if fastTransfer {
+            transferToken &+= 1
+            appendLE(key, count: 8, to: &start)
+        }
+        appendLE(UInt64(jpeg.count), count: 4, to: &start)
+        if fastTransfer {
+            appendLE(UInt64(crc32(jpeg)), count: 4, to: &start)
+            appendLE(UInt64(transferToken), count: 2, to: &start)
+        }
         packetQueue.append(start)
-
-        let maxPacket = peripheral.maximumWriteValueLength(for: .withResponse)
-        let bytesPerChunk = max(1, min(244, maxPacket - 1))
+        let writeType: CBCharacteristicWriteType = fastNoResponse ? .withoutResponse : .withResponse
+        let header = fastTransfer ? 3 : 1
+        let chunk = max(1, min(244, p.maximumWriteValueLength(for: writeType)) - header)
         var offset = 0
         while offset < jpeg.count {
-            let end = min(offset + bytesPerChunk, jpeg.count)
-            var packet = Data([0x02])
+            let end = min(offset + chunk, jpeg.count)
+            var packet = Data([fastTransfer ? 0x12 : 0x02])
+            if fastTransfer { appendLE(UInt64(offset), count: 2, to: &packet) }
             packet.append(jpeg.subdata(in: offset..<end))
             packetQueue.append(packet)
             offset = end
         }
-        packetQueue.append(Data([0x03]))
-        status = "Sending \(jpeg.count) JPEG bytes over Bluetooth..."
+        var finish = Data([fastTransfer ? 0x13 : 0x03])
+        if fastTransfer { appendLE(UInt64(transferToken), count: 2, to: &finish) }
+        packetQueue.append(finish)
+        status = "Sending \(jpeg.count) bytes — \(fastNoResponse ? "fast BLE" : "reliable BLE")"
         sendNextPacket()
     }
 
     private func sendNextPacket() {
-        guard let p = peripheral, let ch = artworkCharacteristic else { return }
+        guard let p = peripheral, let ch = artworkCharacteristic, !packetQueue.isEmpty else { return }
         if packetIndex >= packetQueue.count {
-            status = "Image transmitted (\(artworkBytes) bytes). Check display."
-            packetQueue = []
-            if let next = pendingJPEG {
-                pendingJPEG = nil
-                sendJPEG(next)
+            if fastTransfer {
+                if ackResult != nil { completeFastTransfer(); return }
+                let token = transferToken
+                let timeout = DispatchWorkItem { [weak self] in
+                    guard let self = self, self.transferToken == token, !self.packetQueue.isEmpty else { return }
+                    self.ackResult = false
+                    self.completeFastTransfer()
+                }
+                ackTimeout = timeout
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: timeout)
+            } else {
+                finishTransfer("Image transmitted (legacy BLE)")
             }
             return
         }
-        let packet = packetQueue[packetIndex]
-        p.writeValue(packet, for: ch, type: .withResponse)
+        if fastNoResponse && packetIndex > 0 && packetIndex < packetQueue.count - 1 {
+            while packetIndex < packetQueue.count - 1 && p.canSendWriteWithoutResponse {
+                p.writeValue(packetQueue[packetIndex], for: ch, type: .withoutResponse)
+                packetIndex += 1
+            }
+            if packetIndex < packetQueue.count - 1 { return }
+        }
+        // Finish is sent only after all data has been handed to CoreBluetooth in order.
+        p.writeValue(packetQueue[packetIndex], for: ch, type: .withResponse)
+    }
+
+    func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        guard self.peripheral?.identifier == peripheral.identifier, fastNoResponse,
+              packetIndex > 0, packetIndex < packetQueue.count - 1 else { return }
+        sendNextPacket()
+    }
+
+    private func completeFastTransfer() {
+        ackTimeout?.cancel()
+        if ackResult == true {
+            finishTransfer(String(format: "Display verified %d bytes in %.2f s", artworkBytes, Date().timeIntervalSince(transferStart)))
+        } else if !retried, let jpeg = activeJPEG, activeKey == 0 || activeKey == trackKey() {
+            retried = true
+            beginTransfer(jpeg, key: activeKey, reliable: true)
+        } else {
+            finishTransfer("Artwork rejected or outdated — play another song or retry")
+        }
+    }
+
+    private func finishTransfer(_ message: String) {
+        status = message
+        ackTimeout?.cancel()
+        packetQueue = []
+        packetIndex = 0
+        activeJPEG = nil
+        fastTransfer = false
+        if let next = pendingJPEG {
+            let key = pendingKey
+            pendingJPEG = nil
+            if key == 0 || key == trackKey() { sendJPEG(next, key: key) }
+        }
     }
 
     func peripheral(_ peripheral: CBPeripheral,
                     didWriteValueFor characteristic: CBCharacteristic,
                     error: Error?) {
+        guard self.peripheral?.identifier == peripheral.identifier,
+              characteristic.uuid == BridgeUUID.artwork, !packetQueue.isEmpty else { return }
         if let error = error {
-            packetQueue = []
-            pendingJPEG = nil
-            status = "BLE send error: \(error.localizedDescription)"
+            finishTransfer("BLE send error: \(error.localizedDescription)")
             return
         }
-        guard characteristic.uuid == BridgeUUID.artwork, !packetQueue.isEmpty else { return }
         packetIndex += 1
         sendNextPacket()
     }
+
 }
 
 struct ContentView: View {
@@ -488,7 +677,7 @@ struct ContentView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                Text("S3 Vinyl Artwork v3")
+                Text("S3 Vinyl Artwork v5")
                     .font(.largeTitle.bold())
                 Text(bridge.status)
                     .font(.subheadline)
@@ -507,6 +696,9 @@ struct ContentView: View {
                         .frame(width: 220, height: 220)
                         .overlay(Image(systemName: "music.note").font(.system(size: 48)))
                 }
+                Text(bridge.cacheStatus)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Text(bridge.lastBLEUpdate)
                     .font(.caption)
                     .foregroundStyle(.secondary)
