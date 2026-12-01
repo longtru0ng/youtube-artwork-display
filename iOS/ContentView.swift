@@ -379,7 +379,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 }
                 if let best = best,
                    let address = best["artworkUrl100"] as? String,
-                   let imageURL = URL(string: address.replacingOccurrences(of: "100x100bb", with: "200x200bb")) {
+                   let imageURL = URL(string: address.replacingOccurrences(of: "100x100bb", with: "300x300bb")) {
                     self.matchedSong = "\(best["trackName"] as? String ?? "") — \(best["artistName"] as? String ?? "")"
                     self.downloadCover(imageURL, id: id)
                 } else if country == "US" {
@@ -405,7 +405,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 return
             }
             // Match the JC3248 artwork area, in actual pixels (not Retina points).
-            let size = CGSize(width: 160, height: 160)
+            let size = CGSize(width: 300, height: 300)
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1
             format.opaque = true
@@ -427,7 +427,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
     private func cacheDirectory() -> URL? {
         guard let root = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
-        let dir = root.appendingPathComponent("VinylArtwork160_v5", isDirectory: true)
+        let dir = root.appendingPathComponent("VinylArtwork300_v6", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
         return dir
     }
@@ -459,7 +459,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         for quality: CGFloat in [0.82, 0.70, 0.58, 0.46, 0.34, 0.22, 0.12, 0.05] {
             if let data = image.jpegData(compressionQuality: quality), data.count <= 30000 {
                 if fallback == nil { fallback = data }
-                if data.count <= 6000 { return data }
+                if data.count <= 22000 { return data }
             }
         }
         return fallback
@@ -677,7 +677,7 @@ struct ContentView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                Text("S3 Vinyl Artwork v5")
+                Text("S3 Music Display v6")
                     .font(.largeTitle.bold())
                 Text(bridge.status)
                     .font(.subheadline)
