@@ -31,6 +31,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     private var artworkBytes = 0
     private var titleCharacteristic: CBCharacteristic?
     private var artistCharacteristic: CBCharacteristic?
+    private var pendingJPEG: Data?
 
     override init() {
         super.init()
@@ -71,6 +72,29 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         )
     }
 
+    func connectNewDisplay() {
+        guard central.state == .poweredOn else { return }
+        lookupWork?.cancel()
+        lookupID += 1
+        let old = peripheral
+        peripheral = nil
+        artworkCharacteristic = nil
+        titleCharacteristic = nil
+        artistCharacteristic = nil
+        packetQueue = []
+        pendingJPEG = nil
+        isConnected = false
+        title = ""
+        artist = ""
+        cover = nil
+        matchedSong = ""
+        lastBLEUpdate = "Waiting for new display"
+        UserDefaults.standard.removeObject(forKey: "lastESP32ID")
+        central.stopScan()
+        if let old = old { central.cancelPeripheralConnection(old) }
+        scan()
+    }
+
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
         guard let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral],
               let restored = peripherals.first else { return }
@@ -104,6 +128,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard self.peripheral?.identifier == peripheral.identifier else { return }
         status = "Connected. Discovering music bridge..."
         isConnected = true
         peripheral.discoverServices([BridgeUUID.service])
@@ -111,6 +136,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
     func centralManager(_ central: CBCentralManager,
                         didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard self.peripheral?.identifier == peripheral.identifier else { return }
         // Clear stale identifiers so foreground scanning can find the board again.
         UserDefaults.standard.removeObject(forKey: "lastESP32ID")
         status = "Connection failed: \(error?.localizedDescription ?? "unknown")"
@@ -124,6 +150,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
     func centralManager(_ central: CBCentralManager,
                         didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        guard self.peripheral?.identifier == peripheral.identifier else { return }
         status = "Disconnected. Scanning again..."
         self.peripheral = nil
         artworkCharacteristic = nil
@@ -131,6 +158,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         artistCharacteristic = nil
         isConnected = false
         packetQueue = []
+        pendingJPEG = nil
         if central.state == .poweredOn {
             status = "Reconnecting to ESP32..."
             self.peripheral = peripheral
@@ -258,7 +286,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 }
                 if let best = best,
                    let address = best["artworkUrl100"] as? String,
-                   let imageURL = URL(string: address) {
+                   let imageURL = URL(string: address.replacingOccurrences(of: "100x100bb", with: "300x300bb")) {
                     self.matchedSong = "\(best["trackName"] as? String ?? "") — \(best["artistName"] as? String ?? "")"
                     self.downloadCover(imageURL, id: id)
                 } else if country == "US" {
@@ -282,17 +310,55 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 DispatchQueue.main.async { if id == self?.lookupID { self?.status = "Artwork download failed" } }
                 return
             }
-            // Resize on the phone: ESP32 only needs a small JPEG.
-            let size = CGSize(width: 100, height: 100)
-            let renderer = UIGraphicsImageRenderer(size: size)
+            // Match the JC3248 artwork area, in actual pixels (not Retina points).
+            let size = CGSize(width: 300, height: 300)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = true
+            let renderer = UIGraphicsImageRenderer(size: size, format: format)
             let small = renderer.image { _ in original.draw(in: CGRect(origin: .zero, size: size)) }
-            guard let jpeg = small.jpegData(compressionQuality: 0.60) else { return }
+            guard let jpeg = self.fitJPEG(small) else {
+                DispatchQueue.main.async { if id == self.lookupID { self.status = "JPEG could not fit the display's 30 KB limit" } }
+                return
+            }
             DispatchQueue.main.async {
                 guard id == self.lookupID else { return }
                 self.cover = small
                 self.sendJPEG(jpeg)
             }
         }.resume()
+    }
+
+    private func fitJPEG(_ image: UIImage) -> Data? {
+        for quality: CGFloat in [0.82, 0.70, 0.58, 0.46, 0.34, 0.22, 0.12, 0.05] {
+            if let data = image.jpegData(compressionQuality: quality), data.count <= 30000 {
+                return data
+            }
+        }
+        return nil
+    }
+
+    func sendTestArtwork() {
+        lookupWork?.cancel()
+        lookupID += 1
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 300), format: format).image { context in
+            let colors: [UIColor] = [.red, .green, .blue, .yellow]
+            for (index, color) in colors.enumerated() {
+                color.setFill()
+                context.fill(CGRect(x: CGFloat(index % 2) * 150, y: CGFloat(index / 2) * 150, width: 150, height: 150))
+            }
+            let rect = CGRect(x: 36, y: 110, width: 228, height: 80)
+            UIColor.black.setFill()
+            context.fill(rect)
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.alignment = .center
+            ("BLE TEST" as NSString).draw(in: CGRect(x: 36, y: 130, width: 228, height: 50), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 34), .foregroundColor: UIColor.white, .paragraphStyle: paragraph])
+        }
+        cover = image
+        if let jpeg = fitJPEG(image) { sendJPEG(jpeg) }
     }
 
     private func sendJPEG(_ jpeg: Data) {
@@ -303,6 +369,10 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         }
         guard jpeg.count <= 30000 else {
             status = "Cover too large (\(jpeg.count) bytes)"
+            return
+        }
+        if !packetQueue.isEmpty {
+            pendingJPEG = jpeg
             return
         }
         packetQueue = []
@@ -332,8 +402,12 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     private func sendNextPacket() {
         guard let p = peripheral, let ch = artworkCharacteristic else { return }
         if packetIndex >= packetQueue.count {
-            status = "Image transmitted (\(artworkBytes) bytes). Check Arduino Serial Monitor."
+            status = "Image transmitted (\(artworkBytes) bytes). Check display."
             packetQueue = []
+            if let next = pendingJPEG {
+                pendingJPEG = nil
+                sendJPEG(next)
+            }
             return
         }
         let packet = packetQueue[packetIndex]
@@ -345,6 +419,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                     error: Error?) {
         if let error = error {
             packetQueue = []
+            pendingJPEG = nil
             status = "BLE send error: \(error.localizedDescription)"
             return
         }
@@ -360,7 +435,7 @@ struct ContentView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                Text("S3 Music Artwork")
+                Text("S3 Music Artwork v2")
                     .font(.largeTitle.bold())
                 Text(bridge.status)
                     .font(.subheadline)
@@ -393,8 +468,11 @@ struct ContentView: View {
                 Button("Find & Send Artwork") { bridge.findCover() }
                     .buttonStyle(.borderedProminent)
                     .disabled(bridge.title.isEmpty || bridge.artist.isEmpty)
-                Button("Reconnect to ESP32") { bridge.scan() }
+                Button("Connect New Display") { bridge.connectNewDisplay() }
                     .buttonStyle(.bordered)
+                Button("Send Test Artwork") { bridge.sendTestArtwork() }
+                    .buttonStyle(.bordered)
+                    .disabled(!bridge.isConnected)
                 Text("This app looks up matching artwork using your iPhone's internet connection. The ESP32 uses Bluetooth only.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
