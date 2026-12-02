@@ -455,14 +455,22 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     }
 
     private func fitJPEG(_ image: UIImage) -> Data? {
+        // Keep the original 300 x 300 pixels. Target 15 KB at useful quality.
+        // If detail makes that impossible, prefer quality over a rigid budget.
+        let target = 15000, hardLimit = 30000
         var fallback: Data?
-        for quality: CGFloat in [0.82, 0.70, 0.58, 0.46, 0.34, 0.22, 0.12, 0.05] {
-            if let data = image.jpegData(compressionQuality: quality), data.count <= 30000 {
-                if fallback == nil { fallback = data }
-                if data.count <= 22000 { return data }
+        for quality: CGFloat in [0.82, 0.75, 0.68, 0.61, 0.54, 0.46] {
+            guard let data = image.jpegData(compressionQuality: quality) else { continue }
+            if data.count <= hardLimit && fallback == nil { fallback = data }
+            if data.count <= target { return data }
+        }
+        if let fallback = fallback { return fallback }
+        for quality: CGFloat in [0.34, 0.22, 0.12, 0.05] {
+            if let data = image.jpegData(compressionQuality: quality), data.count <= hardLimit {
+                return data
             }
         }
-        return fallback
+        return nil
     }
 
     func sendTestArtwork() {
@@ -677,7 +685,7 @@ struct ContentView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                Text("S3 Music Display v6")
+                Text("S3 Music Display v6 FastBLE")
                     .font(.largeTitle.bold())
                 Text(bridge.status)
                     .font(.subheadline)
