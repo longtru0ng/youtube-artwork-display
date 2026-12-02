@@ -52,6 +52,10 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     private var connectedArtworkReady = false
     @Published var cacheStatus = "Display cache not checked"
     private var networkTask: URLSessionDataTask?
+    private var lookupTask: Task<Void, Never>?
+    @Published var performance = "No artwork timings yet"
+    private var lookupStarted = Date()
+    private var albumHits = 0
     private var cacheKey = ""
 
     override init() {
@@ -96,7 +100,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     func connectNewDisplay() {
         guard central.state == .poweredOn else { return }
         lookupWork?.cancel()
-        networkTask?.cancel()
+        networkTask?.cancel(); lookupTask?.cancel()
         lookupID += 1
         let old = peripheral
         peripheral = nil
@@ -195,7 +199,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         displayCacheHit = false
         connectedArtworkReady = false
         lookupWork?.cancel()
-        networkTask?.cancel()
+        networkTask?.cancel(); lookupTask?.cancel()
         lookupID += 1
         if central.state == .poweredOn {
             status = "Reconnecting to ESP32..."
@@ -256,7 +260,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             cacheStatus = displayCacheHit ? "Display cache HIT" : "Display cache MISS"
             if displayCacheHit && displayCacheKey != 0 && displayCacheKey == trackKey() {
                 lookupWork?.cancel()
-                networkTask?.cancel()
+                networkTask?.cancel(); lookupTask?.cancel()
                 lookupID += 1
                 pendingJPEG = nil
                 status = "Artwork already on display"
@@ -306,7 +310,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     private func scheduleLookup() {
         lookupWork?.cancel()
         lookupID += 1
-        networkTask?.cancel()
+        networkTask?.cancel(); lookupTask?.cancel()
         pendingJPEG = nil
         guard connectedArtworkReady, !title.isEmpty, !artist.isEmpty else { return }
         let work = DispatchWorkItem { [weak self] in self?.findCover() }
@@ -321,7 +325,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             return
         }
         lookupID += 1
-        networkTask?.cancel()
+        networkTask?.cancel(); lookupTask?.cancel()
         pendingJPEG = nil
         let id = lookupID
         cover = nil
@@ -341,55 +345,99 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             sendJPEG(data)
             return
         }
-        status = "Searching for album artwork..."
-        queryArtwork(country: "US", id: id)
+        lookupStarted = Date()
+        status = "Searching US and Vietnam catalogs..."
+        queryArtwork(id: id)
     }
 
-    private func queryArtwork(country: String, id: Int) {
-        var url = URLComponents(string: "https://itunes.apple.com/search")!
-        url.queryItems = [
-            URLQueryItem(name: "term", value: "\(title) \(artist)"),
-            URLQueryItem(name: "media", value: "music"),
-            URLQueryItem(name: "entity", value: "song"),
-            URLQueryItem(name: "limit", value: "15"),
-            URLQueryItem(name: "country", value: country)
+    private struct CatalogMatch: Sendable {
+        let title: String
+        let artist: String
+        let artwork: String
+        let albumKey: String?
+        let score: Int
+    }
+
+    private static func normalized(_ value: String) -> String {
+        value.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func search(country: String, title: String, artist: String) async -> CatalogMatch? {
+        var components = URLComponents(string: "https://itunes.apple.com/search")!
+        components.queryItems = [
+            URLQueryItem(name: "term", value: title + " " + artist),
+            URLQueryItem(name: "media", value: "music"), URLQueryItem(name: "entity", value: "song"),
+            URLQueryItem(name: "limit", value: "15"), URLQueryItem(name: "country", value: country)
         ]
-        guard let endpoint = url.url else { return }
-        networkTask = URLSession.shared.dataTask(with: endpoint) { [weak self] data, response, error in
+        guard let endpoint = components.url else { return nil }
+        var request = URLRequest(url: endpoint)
+        request.timeoutInterval = 12
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              !Task.isCancelled, let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let results = object["results"] as? [[String: Any]] else { return nil }
+        let nt = normalized(title), na = normalized(artist)
+        guard !nt.isEmpty, !na.isEmpty else { return nil }
+        var best: CatalogMatch?
+        for result in results {
+            let rawTitle = result["trackName"] as? String ?? ""
+            let rawArtist = result["artistName"] as? String ?? ""
+            let t = normalized(rawTitle), a = normalized(rawArtist)
+            guard !t.isEmpty, !a.isEmpty, let raw = result["artworkUrl100"] as? String else { continue }
+            let address = raw.replacingOccurrences(of: "100x100bb", with: "300x300bb")
+            guard let url = URL(string: address), url.scheme == "https",
+                  let host = url.host?.lowercased(), host == "mzstatic.com" || host.hasSuffix(".mzstatic.com") else { continue }
+            let exact = t == nt && a == na
+            let plausible = (t.contains(nt) || nt.contains(t)) && (a.contains(na) || na.contains(a))
+            guard exact || plausible else { continue }
+            // Only reuse a verified collection/image combination; avoid guessing by album name.
+            let albumKey = (result["collectionId"] as? NSNumber).flatMap { id -> String? in
+                exact ? "album-v101:\(id.stringValue):\(address)" : nil
+            }
+            let match = CatalogMatch(title: rawTitle, artist: rawArtist, artwork: address, albumKey: albumKey, score: exact ? 2 : 1)
+            if best == nil || match.score > best!.score { best = match }
+            if exact { break }
+        }
+        return best
+    }
+
+    private func queryArtwork(id: Int) {
+        let t = title, a = artist
+        lookupTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
-            guard let data = data,
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let results = object["results"] as? [[String: Any]] else {
-                DispatchQueue.main.async {
-                    if id == self.lookupID { self.status = "Artwork search failed. Check cellular internet." }
+            let winner = await withTaskGroup(of: CatalogMatch?.self, returning: CatalogMatch?.self) { group in
+                for country in ["US", "VN"] {
+                    group.addTask { await Self.search(country: country, title: t, artist: a) }
                 }
+                var best: CatalogMatch?
+                for await candidate in group {
+                    guard let match = candidate else { continue }
+                    if match.score == 2 { group.cancelAll(); return match }
+                    if best == nil || match.score > best!.score { best = match }
+                }
+                return best
+            }
+            guard !Task.isCancelled, id == self.lookupID else { return }
+            guard let best = winner, let url = URL(string: best.artwork) else {
+                self.status = "No confident match found (US/VN catalogs)"
                 return
             }
-            DispatchQueue.main.async {
-                guard id == self.lookupID else { return }
-                let normalizedTitle = self.clean(self.title)
-                let normalizedArtist = self.clean(self.artist)
-                // Reject weak matches rather than showing an unrelated image.
-                let best = results.first { result in
-                    let t = self.clean(result["trackName"] as? String ?? "")
-                    let a = self.clean(result["artistName"] as? String ?? "")
-                    return (t == normalizedTitle || t.contains(normalizedTitle) || normalizedTitle.contains(t)) &&
-                           (a.contains(normalizedArtist) || normalizedArtist.contains(a)) &&
-                           !t.isEmpty && !a.isEmpty
-                }
-                if let best = best,
-                   let address = best["artworkUrl100"] as? String,
-                   let imageURL = URL(string: address.replacingOccurrences(of: "100x100bb", with: "300x300bb")) {
-                    self.matchedSong = "\(best["trackName"] as? String ?? "") — \(best["artistName"] as? String ?? "")"
-                    self.downloadCover(imageURL, id: id)
-                } else if country == "US" {
-                    self.queryArtwork(country: "VN", id: id)
-                } else {
-                    self.status = "No confident match found (US/VN catalogs)"
-                }
+            self.matchedSong = best.title + " — " + best.artist
+            let lookupMs = Int(Date().timeIntervalSince(self.lookupStarted) * 1000)
+            self.performance = "Catalog: \(lookupMs) ms · Album reuse: \(self.albumHits)"
+            if let album = best.albumKey, let data = self.readCache(album),
+               let image = UIImage(data: data), image.size.width == 300, image.size.height == 300 {
+                self.albumHits += 1
+                self.performance = "Catalog: \(lookupMs) ms · Album reuse: \(self.albumHits)"
+                self.cover = image
+                self.writeCache(data, key: self.cacheKey)
+                self.status = "Verified album artwork reused"
+                self.sendJPEG(data)
+                return
             }
+            self.downloadCover(url, id: id, albumKey: best.albumKey)
         }
-        networkTask?.resume()
     }
 
     private func clean(_ s: String) -> String {
@@ -397,7 +445,8 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
          .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func downloadCover(_ url: URL, id: Int) {
+    private func downloadCover(_ url: URL, id: Int, albumKey: String?) {
+        let downloadStarted = Date()
         status = "Downloading matched cover on iPhone..."
         networkTask = URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
             guard let self = self, let data = data, let original = UIImage(data: data) else {
@@ -419,6 +468,8 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 guard id == self.lookupID else { return }
                 self.cover = small
                 self.writeCache(jpeg, key: self.cacheKey)
+                if let albumKey = albumKey { self.writeCache(jpeg, key: albumKey) }
+                self.performance += " · Image: \(Int(Date().timeIntervalSince(downloadStarted)*1000)) ms · \(jpeg.count/1024) KiB"
                 self.sendJPEG(jpeg)
             }
         }
@@ -455,19 +506,32 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     }
 
     private func fitJPEG(_ image: UIImage) -> Data? {
-        var fallback: Data?
-        for quality: CGFloat in [0.82, 0.70, 0.58, 0.46, 0.34, 0.22, 0.12, 0.05] {
-            if let data = image.jpegData(compressionQuality: quality), data.count <= 30000 {
-                if fallback == nil { fallback = data }
-                if data.count <= 22000 { return data }
+        // Keep 300x300. Choose the highest tested quality within the transfer budget.
+        let target = 22000, hardLimit = 30000
+        guard let initial = image.jpegData(compressionQuality: 0.82) else { return nil }
+        if initial.count <= target { return initial }
+        var best: Data?
+        var fallback: Data? = initial.count <= hardLimit ? initial : nil
+        var lo: CGFloat = 0.05, hi: CGFloat = 0.82
+        if let low = image.jpegData(compressionQuality: lo) {
+            if low.count <= target { best = low }
+            else if low.count <= hardLimit && fallback == nil { fallback = low }
+        }
+        for _ in 0..<4 {
+            let q = (lo + hi) / 2
+            guard let data = image.jpegData(compressionQuality: q) else { break }
+            if data.count <= target { best = data; lo = q }
+            else {
+                hi = q
+                if data.count <= hardLimit && fallback == nil { fallback = data }
             }
         }
-        return fallback
+        return best ?? fallback
     }
 
     func sendTestArtwork() {
         lookupWork?.cancel()
-        networkTask?.cancel()
+        networkTask?.cancel(); lookupTask?.cancel()
         lookupID += 1
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
@@ -511,10 +575,12 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     }
 
     private func crc32(_ data: Data) -> UInt32 {
+        let table: [UInt32] = [0x00000000,0x1db71064,0x3b6e20c8,0x26d930ac,0x76dc4190,0x6b6b51f4,0x4db26158,0x5005713c,0xedb88320,0xf00f9344,0xd6d6a3e8,0xcb61b38c,0x9b64c2b0,0x86d3d2d4,0xa00ae278,0xbdbdf21c]
         var crc: UInt32 = 0xffffffff
         for byte in data {
             crc ^= UInt32(byte)
-            for _ in 0..<8 { crc = (crc >> 1) ^ ((crc & 1) != 0 ? 0xedb88320 : 0) }
+            crc = (crc >> 4) ^ table[Int(crc & 15)]
+            crc = (crc >> 4) ^ table[Int(crc & 15)]
         }
         return ~crc
     }
@@ -677,7 +743,7 @@ struct ContentView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                Text("S3 Music Display v6")
+                Text("S3 Music Display v10.1")
                     .font(.largeTitle.bold())
                 Text(bridge.status)
                     .font(.subheadline)
@@ -696,6 +762,7 @@ struct ContentView: View {
                         .frame(width: 220, height: 220)
                         .overlay(Image(systemName: "music.note").font(.system(size: 48)))
                 }
+                Text(bridge.performance).font(.caption).foregroundStyle(.secondary)
                 Text(bridge.cacheStatus)
                     .font(.caption)
                     .foregroundStyle(.secondary)
