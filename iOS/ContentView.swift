@@ -8,13 +8,14 @@ import CryptoKit
 import PhotosUI
 
 private enum BridgeUUID {
-    static let service = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001050")
-    static let title   = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001051")
-    static let artist  = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001052")
-    static let artwork = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001053")
-    static let cache = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001054")
-    static let ack = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001055")
-    static let rxAck = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001056")
+    static let service = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001060")
+    static let title   = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001061")
+    static let artist  = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001062")
+    static let artwork = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001063")
+    static let cache = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001064")
+    static let ack = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001065")
+    static let rxAck = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001066")
+    static let link = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001067")
 }
 
 final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
@@ -46,6 +47,11 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     private var displayCacheKey: UInt64 = 0
     private var displayCacheHit = false
     private var rxCharacteristic: CBCharacteristic?
+    private var linkCharacteristic: CBCharacteristic?
+    @Published var linkStatus = "Connection measurements unavailable"
+    @Published var fastJPEG = UserDefaults.standard.bool(forKey: "fastJPEG106") {
+        didSet { UserDefaults.standard.set(fastJPEG, forKey: "fastJPEG106") }
+    }
     @Published var turboReady = false
     @Published var turboStatus = "Waiting for Turbo service"
     @Published var benchmarkStatus = "Not tested"
@@ -150,7 +156,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
         // A previously discovered peripheral can be reconnected without scanning.
         // This matters when the screen is locked: background scans are limited.
-        if let idString = UserDefaults.standard.string(forKey: "lastESP32TurboID"),
+        if let idString = UserDefaults.standard.string(forKey: "lastESP32MaxID"),
            let id = UUID(uuidString: idString),
            let saved = central.retrievePeripherals(withIdentifiers: [id]).first {
             peripheral = saved
@@ -183,7 +189,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         ackCharacteristic = nil
         displayCacheKey = 0
         displayCacheHit = false
-        turboReady = false; cacheReadComplete = false; rxCharacteristic = nil; readinessWork?.cancel(); subscriptionRetries = 0
+        turboReady = false; cacheReadComplete = false; rxCharacteristic = nil; linkCharacteristic = nil; linkStatus = "Connection measurements unavailable"; readinessWork?.cancel(); subscriptionRetries = 0
         cacheStatus = "Display cache not checked"
         isConnected = false
         title = ""
@@ -191,7 +197,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         cover = nil
         matchedSong = ""
         lastBLEUpdate = "Waiting for new display"
-        UserDefaults.standard.removeObject(forKey: "lastESP32TurboID")
+        UserDefaults.standard.removeObject(forKey: "lastESP32MaxID")
         central.stopScan()
         if let old = old { central.cancelPeripheralConnection(old) }
         scan()
@@ -223,7 +229,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         guard advertisedServices.contains(BridgeUUID.service) || name == "S3 Music" else { return }
         self.peripheral = peripheral
         self.peripheral?.delegate = self
-        UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: "lastESP32TurboID")
+        UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: "lastESP32MaxID")
         central.stopScan()
         status = "Connecting to ESP32-S3..."
         central.connect(peripheral, options: nil)
@@ -240,7 +246,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                         didFailToConnect peripheral: CBPeripheral, error: Error?) {
         guard self.peripheral?.identifier == peripheral.identifier else { return }
         // Clear stale identifiers so foreground scanning can find the board again.
-        UserDefaults.standard.removeObject(forKey: "lastESP32TurboID")
+        UserDefaults.standard.removeObject(forKey: "lastESP32MaxID")
         status = "Connection failed: \(error?.localizedDescription ?? "unknown")"
         self.peripheral = nil
         artworkCharacteristic = nil
@@ -250,7 +256,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         resetTransfer()
         cacheCharacteristic = nil
         ackCharacteristic = nil
-        turboReady = false; cacheReadComplete = false; rxCharacteristic = nil; readinessWork?.cancel(); subscriptionRetries = 0
+        turboReady = false; cacheReadComplete = false; rxCharacteristic = nil; linkCharacteristic = nil; linkStatus = "Connection measurements unavailable"; readinessWork?.cancel(); subscriptionRetries = 0
         scan()
     }
 
@@ -268,7 +274,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         ackCharacteristic = nil
         displayCacheKey = 0
         displayCacheHit = false
-        turboReady = false; cacheReadComplete = false; rxCharacteristic = nil; readinessWork?.cancel(); subscriptionRetries = 0
+        turboReady = false; cacheReadComplete = false; rxCharacteristic = nil; linkCharacteristic = nil; linkStatus = "Connection measurements unavailable"; readinessWork?.cancel(); subscriptionRetries = 0
         lookupWork?.cancel()
         networkTask?.cancel(); lookupTask?.cancel()
         lookupID += 1
@@ -283,10 +289,10 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         if let error = error { status = "Service error: \(error.localizedDescription)"; return }
         guard let service = peripheral.services?.first(where: { $0.uuid == BridgeUUID.service }) else {
-            status = "Turbo service missing — install v10.5 firmware, then Connect New Display"
+            status = "Turbo service missing — install v10.6 firmware, then Connect New Display"
             return
         }
-        peripheral.discoverCharacteristics([BridgeUUID.title, BridgeUUID.artist, BridgeUUID.artwork, BridgeUUID.cache, BridgeUUID.ack, BridgeUUID.rxAck], for: service)
+        peripheral.discoverCharacteristics([BridgeUUID.title, BridgeUUID.artist, BridgeUUID.artwork, BridgeUUID.cache, BridgeUUID.ack, BridgeUUID.rxAck, BridgeUUID.link], for: service)
     }
 
     func peripheral(_ peripheral: CBPeripheral,
@@ -315,6 +321,9 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 ackCharacteristic = characteristic
                 peripheral.setNotifyValue(true, for: characteristic)
             }
+            if characteristic.uuid == BridgeUUID.link {
+                linkCharacteristic = characteristic
+            }
             if characteristic.uuid == BridgeUUID.rxAck {
                 rxCharacteristic = characteristic
                 peripheral.setNotifyValue(true, for: characteristic)
@@ -336,8 +345,14 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         if turboReady && !wasReady {
             readinessWork?.cancel()
             status = "Turbo Fast BLE ready"
+            refreshLink()
             scheduleLookup()
         }
+    }
+
+    func refreshLink() {
+        guard let p = peripheral, let ch = linkCharacteristic, isConnected else { return }
+        p.readValue(for: ch)
     }
 
     private func scheduleReadinessCheck() {
@@ -383,6 +398,25 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 pendingFallbackKey = nil
                 status = "Artwork already on display"
             }
+            return
+        }
+        if characteristic.uuid == BridgeUUID.link {
+            guard bytes.count == 20, bytes[0] == 1 else { return }
+            let interval = Double(readLE(bytes, offset: 1, count: 2)) * 1.25
+            let latency = readLE(bytes, offset: 3, count: 2)
+            let mtu = readLE(bytes, offset: 5, count: 2)
+            let phy: (UInt8) -> String = { $0 == 1 ? "1M" : $0 == 2 ? "2M" : $0 == 3 ? "Coded" : "unknown" }
+            let packets = readLE(bytes, offset: 9, count: 2)
+            let payload = readLE(bytes, offset: 11, count: 2)
+            let compose = readLE(bytes, offset: 13, count: 2)
+            let lcd = readLE(bytes, offset: 15, count: 2)
+            let timeout = readLE(bytes, offset: 17, count: 2) * 10
+            let wnr = peripheral.maximumWriteValueLength(for: .withoutResponse)
+            linkStatus = String(format: "Interval %.2f ms · MTU %llu · WNR %d B · latency %llu · timeout %llu ms", interval, mtu, wnr, latency, timeout)
+                + " · PHY TX/RX \(phy(bytes[7]))/\(phy(bytes[8]))"
+                + " · Last RX \(packets) packets / \(payload) B"
+                + " · Decode + compose \(compose) ms · LCD flush \(lcd) ms"
+                + " · Sample cache \(bytes[19] == 1 ? "ON" : "OFF")"
             return
         }
         if characteristic.uuid == BridgeUUID.rxAck {
@@ -644,6 +678,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
     private func downloadCover(_ url: URL, id: Int, albumKey: String? = nil) {
         let downloadStarted = Date()
+        let useFastJPEG = fastJPEG
         status = "Downloading matched cover on iPhone..."
         networkTask = URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
             guard let self = self, let data = data, let original = UIImage(data: data) else {
@@ -657,7 +692,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             format.opaque = true
             let renderer = UIGraphicsImageRenderer(size: size, format: format)
             let small = renderer.image { _ in original.draw(in: CGRect(origin: .zero, size: size)) }
-            guard let jpeg = self.fitJPEG(small) else {
+            guard let jpeg = self.fitJPEG(small, fast: useFastJPEG) else {
                 DispatchQueue.main.async { self.requestFallback(id: id, reason: "Artwork compression failed") }
                 return
             }
@@ -703,9 +738,9 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         }
     }
 
-    private func fitJPEG(_ image: UIImage) -> Data? {
-        // Keep 300x300. Choose the highest tested quality within the transfer budget.
-        let target = 22000, hardLimit = 30000
+    private func fitJPEG(_ image: UIImage, fast: Bool = false) -> Data? {
+        // Keep 300x300. Only new downloads use the optional compact profile.
+        let target = fast ? 14000 : 22000, hardLimit = 30000
         guard let initial = image.jpegData(compressionQuality: 0.82) else { return nil }
         if initial.count <= target { return initial }
         var best: Data?
@@ -802,10 +837,10 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             source.draw(in: CGRect(origin: .zero, size: size))
         }
         var smallest: Data?
-        for q: CGFloat in [0.6, 0.35, 0.15, 0.05, 0.0] {
+        for q: CGFloat in [0.40, 0.28, 0.18, 0.10, 0.05, 0.0] {
             if let bytes = image.jpegData(compressionQuality: q), bytes.count <= 30000 {
                 if smallest == nil || bytes.count < smallest!.count { smallest = bytes }
-                if bytes.count <= 4000 { return bytes }
+                if bytes.count <= 1800 { return bytes }
             }
         }
         return smallest
@@ -1072,6 +1107,8 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             }
         } else if let fallback = fallback, fallback == trackKey() {
             sendFallback(fallback)
+        } else {
+            refreshLink()
         }
     }
 
@@ -1101,7 +1138,7 @@ struct ContentView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                Text("S3 Music Display v10.5 Turbo")
+                Text("S3 Music Display v10.6 Max")
                     .font(.largeTitle.bold())
                 Text(bridge.status)
                     .font(.subheadline)
@@ -1124,6 +1161,10 @@ struct ContentView: View {
                 Text(bridge.performance).font(.caption).foregroundStyle(.secondary)
                 Button("Raw BLE speed test · 30 KB") { bridge.runBenchmark() }.buttonStyle(.bordered).disabled(!bridge.turboReady || bridge.benchmarkRunning)
                 Text(bridge.benchmarkStatus).font(.caption).foregroundStyle(.secondary)
+                Text(bridge.linkStatus).font(.caption).foregroundStyle(.secondary)
+                Button("Refresh BLE diagnostics") { bridge.refreshLink() }.buttonStyle(.bordered).disabled(!bridge.turboReady)
+                Toggle("Fast JPEG profile (14 KB target)", isOn: $bridge.fastJPEG)
+                Text("Applies to newly downloaded covers only. 300 × 300 resolution retained; cached covers are not recompressed.").font(.caption).foregroundStyle(.secondary)
                 Text(bridge.cacheStatus)
                     .font(.caption)
                     .foregroundStyle(.secondary)
