@@ -857,6 +857,7 @@ struct ContentView: View {
     @StateObject private var bridge = ArtworkBridge()
     @State private var pickedImage: PhotosPickerItem?
     @State private var artworkKey: UInt64 = 0
+    @State private var showPhotoPicker = false
     @State private var showSettings = false
     @State private var confirmClear = false
 
@@ -936,10 +937,14 @@ struct ContentView: View {
                 Button("Send Test Artwork") { bridge.sendTestArtwork() }
                     .buttonStyle(.bordered)
                     .disabled(!bridge.isConnected)
-                PhotosPicker(selection: $pickedImage, matching: .images) {
+                Button {
+                    artworkKey = bridge.currentTrackIdentity()
+                    pickedImage = nil
+                    showPhotoPicker = true
+                } label: {
                     Label("Replace current cover", systemImage: "photo")
                 }
-                .simultaneousGesture(TapGesture().onEnded { artworkKey = bridge.currentTrackIdentity() })
+                .photosPicker(isPresented: $showPhotoPicker, selection: $pickedImage, matching: .images)
                 .disabled(!bridge.isConnected || bridge.title.isEmpty || bridge.artist.isEmpty)
                 .onChange(of: pickedImage) { item in
                     let key = artworkKey
