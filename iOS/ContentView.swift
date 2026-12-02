@@ -8,14 +8,14 @@ import CryptoKit
 import PhotosUI
 
 private enum BridgeUUID {
-    static let service = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001060")
-    static let title   = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001061")
-    static let artist  = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001062")
-    static let artwork = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001063")
-    static let cache = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001064")
-    static let ack = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001065")
-    static let rxAck = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001066")
-    static let link = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001067")
+    static let service = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001070")
+    static let title   = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001071")
+    static let artist  = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001072")
+    static let artwork = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001073")
+    static let cache = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001074")
+    static let ack = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001075")
+    static let rxAck = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001076")
+    static let link = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001077")
 }
 
 final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
@@ -56,6 +56,20 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     @Published var turboStatus = "Waiting for Turbo service"
     @Published var benchmarkStatus = "Not tested"
     @Published var benchmarkRunning = false
+    @Published var tuningStatus = "Run Auto-tune to compare packet sizes"
+    private var tuningSizes: [Int] = []
+    private var tuningResults: [(size: Int, ms: UInt64)] = []
+    private var tuningCurrent: Int? = nil
+    private var tuningLookupID = 0
+    private var tuningLimit = 0
+    private var packetSizeKey: String {
+        "packetSize107-\(peripheral?.identifier.uuidString ?? "unknown")-\(peripheral?.maximumWriteValueLength(for: .withoutResponse) ?? 0)"
+    }
+    private var selectedWriteSize: Int {
+        let cap = min(512, peripheral?.maximumWriteValueLength(for: .withoutResponse) ?? 20)
+        let saved = UserDefaults.standard.integer(forKey: packetSizeKey)
+        return saved >= 19 && saved <= cap ? saved : cap
+    }
     private var benchmarkActive = false
     private var receivedResult: UInt8?
     private var renderedResult: UInt8?
@@ -156,7 +170,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
         // A previously discovered peripheral can be reconnected without scanning.
         // This matters when the screen is locked: background scans are limited.
-        if let idString = UserDefaults.standard.string(forKey: "lastESP32MaxID"),
+        if let idString = UserDefaults.standard.string(forKey: "lastESP32InstantID"),
            let id = UUID(uuidString: idString),
            let saved = central.retrievePeripherals(withIdentifiers: [id]).first {
             peripheral = saved
@@ -197,7 +211,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         cover = nil
         matchedSong = ""
         lastBLEUpdate = "Waiting for new display"
-        UserDefaults.standard.removeObject(forKey: "lastESP32MaxID")
+        UserDefaults.standard.removeObject(forKey: "lastESP32InstantID")
         central.stopScan()
         if let old = old { central.cancelPeripheralConnection(old) }
         scan()
@@ -229,7 +243,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         guard advertisedServices.contains(BridgeUUID.service) || name == "S3 Music" else { return }
         self.peripheral = peripheral
         self.peripheral?.delegate = self
-        UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: "lastESP32MaxID")
+        UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: "lastESP32InstantID")
         central.stopScan()
         status = "Connecting to ESP32-S3..."
         central.connect(peripheral, options: nil)
@@ -246,7 +260,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                         didFailToConnect peripheral: CBPeripheral, error: Error?) {
         guard self.peripheral?.identifier == peripheral.identifier else { return }
         // Clear stale identifiers so foreground scanning can find the board again.
-        UserDefaults.standard.removeObject(forKey: "lastESP32MaxID")
+        UserDefaults.standard.removeObject(forKey: "lastESP32InstantID")
         status = "Connection failed: \(error?.localizedDescription ?? "unknown")"
         self.peripheral = nil
         artworkCharacteristic = nil
@@ -289,7 +303,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         if let error = error { status = "Service error: \(error.localizedDescription)"; return }
         guard let service = peripheral.services?.first(where: { $0.uuid == BridgeUUID.service }) else {
-            status = "Turbo service missing — install v10.6 firmware, then Connect New Display"
+            status = "Turbo service missing — install v10.7 firmware, then Connect New Display"
             return
         }
         peripheral.discoverCharacteristics([BridgeUUID.title, BridgeUUID.artist, BridgeUUID.artwork, BridgeUUID.cache, BridgeUUID.ack, BridgeUUID.rxAck, BridgeUUID.link], for: service)
@@ -345,6 +359,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         if turboReady && !wasReady {
             readinessWork?.cancel()
             status = "Turbo Fast BLE ready"
+            tuningStatus = "Selected write size: \(selectedWriteSize) B" + (UserDefaults.standard.integer(forKey: packetSizeKey) == 0 ? " (not tuned yet)" : " (saved)")
             refreshLink()
             scheduleLookup()
         }
@@ -401,7 +416,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             return
         }
         if characteristic.uuid == BridgeUUID.link {
-            guard bytes.count == 20, bytes[0] == 1 else { return }
+            guard bytes.count == 28, bytes[0] == 2 else { return }
             let interval = Double(readLE(bytes, offset: 1, count: 2)) * 1.25
             let latency = readLE(bytes, offset: 3, count: 2)
             let mtu = readLE(bytes, offset: 5, count: 2)
@@ -416,6 +431,10 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 + " · PHY TX/RX \(phy(bytes[7]))/\(phy(bytes[8]))"
                 + " · Last RX \(packets) packets / \(payload) B"
                 + " · Decode + compose \(compose) ms · LCD flush \(lcd) ms"
+                + " · JPEG \(readLE(bytes, offset: 20, count: 2)) ms"
+                + " · Label \(readLE(bytes, offset: 22, count: 2)) ms"
+                + " · Deck \(readLE(bytes, offset: 24, count: 2)) ms"
+                + " · Album \(readLE(bytes, offset: 26, count: 2)) ms"
                 + " · Sample cache \(bytes[19] == 1 ? "ON" : "OFF")"
             return
         }
@@ -825,6 +844,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         activeJPEG = nil; receivedResult = nil; renderedResult = nil
         previewActive = false; fallbackActive = false; previewRenderToken = nil
         benchmarkActive = false; benchmarkRunning = false
+        tuningSizes = []; tuningResults = []; tuningCurrent = nil
     }
 
     // Always generate a small image for a cover that needs a BLE transfer.
@@ -942,14 +962,49 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     }
 
     func runBenchmark() {
-        guard turboReady, packetQueue.isEmpty, !retryScheduled else { benchmarkStatus = "Wait until Turbo is ready and idle"; return }
-        benchmarkRunning = true; benchmarkActive = true; retried = true; previewActive = false
-        benchmarkStatus = "Sending 30,000 raw bytes…"
-        let bytes = Data((0..<30000).map { UInt8(truncatingIfNeeded: ($0 * 31 + 17) ^ ($0 >> 3)) })
-        beginTransfer(bytes, key: 0, benchmark: true)
+        guard turboReady, packetQueue.isEmpty, !retryScheduled, !benchmarkRunning else { benchmarkStatus = "Wait until Turbo is ready and idle"; return }
+        tuningCurrent = nil; tuningSizes = []; tuningResults = []
+        beginBenchmark(size: selectedWriteSize)
     }
 
-    private func beginTransfer(_ jpeg: Data, key: UInt64, benchmark: Bool = false) {
+    func autoTune() {
+        guard turboReady, packetQueue.isEmpty, !retryScheduled, !benchmarkRunning else { tuningStatus = "Wait until artwork finishes"; return }
+        tuningLimit = peripheral?.maximumWriteValueLength(for: .withoutResponse) ?? 0
+        tuningSizes = [244,495,512].filter { $0 <= tuningLimit }
+        if tuningSizes.isEmpty { tuningSizes = [min(512,tuningLimit)] }
+        tuningLookupID = lookupID; tuningResults = []
+        nextTune()
+    }
+
+    private func nextTune() {
+        guard turboReady, packetQueue.isEmpty, !retryScheduled, !tuningSizes.isEmpty else { return }
+        let size = tuningSizes.removeFirst()
+        tuningCurrent = size
+        tuningStatus = "Auto-tuning \(size) B · \(tuningResults.count + 1)/\(tuningResults.count + tuningSizes.count + 1)"
+        beginBenchmark(size: size)
+    }
+
+    private func beginBenchmark(size: Int) {
+        benchmarkRunning = true; benchmarkActive = true; retried = true; previewActive = false
+        benchmarkStatus = "Sending 30,000 raw bytes with \(size) B writes…"
+        let bytes = Data((0..<30000).map { UInt8(truncatingIfNeeded: ($0 * 31 + 17) ^ ($0 >> 3)) })
+        beginTransfer(bytes, key: 0, benchmark: true, writeSize: size)
+    }
+
+    private func completeTune(ms: UInt64) {
+        guard let size = tuningCurrent else { return }
+        tuningResults.append((size, max(1,ms)))
+        tuningCurrent = nil
+        if !tuningSizes.isEmpty { return }
+        guard let best = tuningResults.min(by: { $0.ms < $1.ms }) else { return }
+        guard tuningLimit == peripheral?.maximumWriteValueLength(for: .withoutResponse) else {
+            tuningStatus = "MTU changed — tune again"; return
+        }
+        UserDefaults.standard.set(best.size, forKey: packetSizeKey)
+        tuningStatus = tuningResults.map { String(format: "%d B: %.2f KiB/s", $0.size, 30000.0/1024.0/(Double($0.ms)/1000.0)) }.joined(separator: " · ") + " · Selected \(best.size) B"
+    }
+
+    private func beginTransfer(_ jpeg: Data, key: UInt64, benchmark: Bool = false, writeSize: Int? = nil) {
         guard turboReady, let p = peripheral, artworkCharacteristic != nil else { status = "Turbo not ready"; return }
         ackTimeout?.cancel()
         fallbackActive = false; benchmarkActive = benchmark
@@ -965,7 +1020,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         appendLE(UInt64(crc32(jpeg)), count: 4, to: &start)
         appendLE(UInt64(transferToken), count: 2, to: &start)
         packetQueue.append(start)
-        let chunk = max(1, min(512, p.maximumWriteValueLength(for: .withoutResponse)) - 3)
+        let chunk = max(1, min(writeSize ?? selectedWriteSize, min(512, p.maximumWriteValueLength(for: .withoutResponse))) - 3)
         var offset = 0
         while offset < jpeg.count {
             let end = min(offset + chunk, jpeg.count)
@@ -1033,7 +1088,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             let info = String(format: "%@ %llu ms (%.1f KiB/s)", label, rxMillis, rate)
             if benchmarkActive { benchmarkStatus = info + String(format: " · phone round-trip %.0f ms", Date().timeIntervalSince(transferStart)*1000) }
             else { performance += " · " + info }
-            if benchmarkActive { finishTransfer("Raw benchmark completed — no JPEG or SD write"); return }
+            if benchmarkActive { completeTune(ms: rxMillis); finishTransfer("Raw benchmark completed — no JPEG or SD write"); return }
             if previewActive { finishTransfer("Preview received — streaming final now"); return }
             // Final render is independent from reception and may arrive later.
             armTimeout(seconds: 8)
@@ -1050,13 +1105,13 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         if controlInFlight || packetIndex < packetQueue.count {
             // Do not start another packet stream while an ATT completion is outstanding.
             status = message + " — reconnecting"
-            if benchmarkActive { benchmarkStatus = message }
+            if benchmarkActive { benchmarkStatus = message; tuningStatus = "Benchmark interrupted — previous packet size retained" }
             turboReady = false
             if let p = peripheral { central.cancelPeripheralConnection(p) }
             resetTransfer()
             return
         }
-        if benchmarkActive { benchmarkStatus = message; finishTransfer(message); return }
+        if benchmarkActive { benchmarkStatus = message; tuningCurrent = nil; tuningSizes = []; tuningStatus = "Benchmark failed — previous packet size retained"; finishTransfer(message); return }
         if previewActive || fallbackActive { finishTransfer(message); return }
         guard !retried, let jpeg = activeJPEG, activeKey == 0 || activeKey == trackKey(), turboReady,
               !controlInFlight, packetIndex >= packetQueue.count else {
@@ -1093,6 +1148,9 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         previewActive = false
         fallbackActive = false
         benchmarkActive = false; benchmarkRunning = false
+        if !tuningSizes.isEmpty && (lookupID != tuningLookupID || pendingJPEG != nil || pendingFallbackKey != nil) {
+            tuningSizes = []; tuningCurrent = nil; tuningStatus = "Auto-tune paused for new artwork — rerun when idle"
+        }
         let fallback = pendingFallbackKey
         pendingFallbackKey = nil
         if let next = pendingJPEG {
@@ -1107,6 +1165,8 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             }
         } else if let fallback = fallback, fallback == trackKey() {
             sendFallback(fallback)
+        } else if !tuningSizes.isEmpty {
+            nextTune()
         } else {
             refreshLink()
         }
@@ -1138,7 +1198,7 @@ struct ContentView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                Text("S3 Music Display v10.6 Max")
+                Text("S3 Music Display v10.7 Instant")
                     .font(.largeTitle.bold())
                 Text(bridge.status)
                     .font(.subheadline)
@@ -1161,6 +1221,8 @@ struct ContentView: View {
                 Text(bridge.performance).font(.caption).foregroundStyle(.secondary)
                 Button("Raw BLE speed test · 30 KB") { bridge.runBenchmark() }.buttonStyle(.bordered).disabled(!bridge.turboReady || bridge.benchmarkRunning)
                 Text(bridge.benchmarkStatus).font(.caption).foregroundStyle(.secondary)
+                Button("Auto-tune 244 / 495 / 512 B") { bridge.autoTune() }.buttonStyle(.borderedProminent).disabled(!bridge.turboReady || bridge.benchmarkRunning)
+                Text(bridge.tuningStatus).font(.caption).foregroundStyle(.secondary)
                 Text(bridge.linkStatus).font(.caption).foregroundStyle(.secondary)
                 Button("Refresh BLE diagnostics") { bridge.refreshLink() }.buttonStyle(.bordered).disabled(!bridge.turboReady)
                 Toggle("Fast JPEG profile (14 KB target)", isOn: $bridge.fastJPEG)
