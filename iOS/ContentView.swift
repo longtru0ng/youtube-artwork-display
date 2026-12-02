@@ -14,38 +14,8 @@ private enum BridgeUUID {
     static let artwork = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001003")
     static let cache = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001004")
     static let ack = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001005")
-    static let config = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001007")
 }
 
-struct DisplayConfig: Equatable {
-    var mode = 0
-    var brightness = 70
-    var rpm = 1
-    var finish = 0
-    var palette = 0
-    var crossfade = true
-    var still = false
-    var ambient = true
-    var wave = true
-    var edge = false
-    var adaptive = false
-    var sleep = 0
-    var bytes: Data {
-        var flags = 0
-        if crossfade { flags |= 1 }; if still { flags |= 2 }
-        if ambient { flags |= 4 }; if wave { flags |= 8 }
-        if edge { flags |= 16 }; if adaptive { flags |= 64 }
-        return Data([1, UInt8(clamping: mode), UInt8(clamping: brightness), UInt8(clamping: rpm), UInt8(clamping: finish), UInt8(clamping: palette), UInt8(flags), UInt8(clamping: sleep)])
-    }
-    init() {}
-    init?(_ data: Data) {
-        let b = Array(data)
-        guard b.count == 8, b[0] == 1, b[1] <= 1, (10...100).contains(b[2]), b[3] <= 3, b[4] <= 6, b[5] <= 4, b[6] < 128, b[7] <= 60 else { return nil }
-        mode = Int(b[1]); brightness = Int(b[2]); rpm = Int(b[3]); finish = Int(b[4]); palette = Int(b[5]); sleep = Int(b[7])
-        crossfade = b[6] & 1 != 0; still = b[6] & 2 != 0; ambient = b[6] & 4 != 0; wave = b[6] & 8 != 0
-        edge = b[6] & 16 != 0; adaptive = b[6] & 64 != 0
-    }
-}
 final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     @Published var status = "Starting Bluetooth..."
     @Published var title = ""
@@ -84,54 +54,9 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     @Published var cacheStatus = "Display cache not checked"
     private var networkTask: URLSessionDataTask?
     private var cacheKey = ""
-    private var configCharacteristic: CBCharacteristic?
-    @Published var displayConfig = DisplayConfig()
-    @Published var configAvailable = false
-    @Published var configStatus = "Connect a v10.2 display"
     @Published var alternativeArt = false
     @Published var cacheInfo = ""
-    private var configTimeout: DispatchWorkItem?
-    private var configRequested: DisplayConfig?
     private var lastMusicBrainz = Date.distantPast
-
-    func applyConfig() {
-        guard let p = peripheral, let ch = configCharacteristic, configAvailable, isConnected else { return }
-        configTimeout?.cancel()
-        configRequested = displayConfig
-        configStatus = "Applying settings…"
-        p.writeValue(displayConfig.bytes, for: ch, type: .withResponse)
-        let work = DispatchWorkItem { [weak self] in
-            guard let self = self, self.configRequested != nil else { return }
-            self.configRequested = nil
-            self.configStatus = "No confirmation. Check pairing and try Refresh."
-            self.refreshConfig()
-        }
-        configTimeout = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
-    }
-
-    func refreshConfig() {
-        guard let p = peripheral, isConnected else {
-            configStatus = "Display not connected. Use Connect New Display."
-            return
-        }
-        configStatus = "Reading display settings…"
-        if let ch = configCharacteristic {
-            p.readValue(for: ch)
-        } else if let service = p.services?.first(where: { $0.uuid == BridgeUUID.service }) {
-            p.discoverCharacteristics(nil, for: service)
-        } else {
-            p.discoverServices([BridgeUUID.service])
-        }
-    }
-
-    private func resetConfig() {
-        configTimeout?.cancel()
-        configRequested = nil
-        configAvailable = false
-        configCharacteristic = nil
-        configStatus = "Connect a v10.2 display"
-    }
 
     func currentTrackIdentity() -> UInt64 { trackKey() }
 
@@ -225,7 +150,6 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         let old = peripheral
         peripheral = nil
         artworkCharacteristic = nil
-        resetConfig()
         titleCharacteristic = nil
         artistCharacteristic = nil
         resetTransfer()
@@ -294,7 +218,6 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         status = "Connection failed: \(error?.localizedDescription ?? "unknown")"
         self.peripheral = nil
         artworkCharacteristic = nil
-        resetConfig()
         titleCharacteristic = nil
         artistCharacteristic = nil
         isConnected = false
@@ -311,7 +234,6 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         status = "Disconnected. Scanning again..."
         self.peripheral = nil
         artworkCharacteristic = nil
-        resetConfig()
         titleCharacteristic = nil
         artistCharacteristic = nil
         isConnected = false
@@ -338,7 +260,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             status = "Bridge service not found"
             return
         }
-        peripheral.discoverCharacteristics(nil, for: service)
+        peripheral.discoverCharacteristics([BridgeUUID.title, BridgeUUID.artist, BridgeUUID.artwork, BridgeUUID.cache, BridgeUUID.ack], for: service)
     }
 
     func peripheral(_ peripheral: CBPeripheral,
@@ -363,17 +285,11 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 peripheral.setNotifyValue(true, for: characteristic)
                 peripheral.readValue(for: characteristic)
             }
-            if characteristic.uuid == BridgeUUID.config {
-                configCharacteristic = characteristic
-                peripheral.setNotifyValue(true, for: characteristic)
-                peripheral.readValue(for: characteristic)
-            }
             if characteristic.uuid == BridgeUUID.ack {
                 ackCharacteristic = characteristic
                 peripheral.setNotifyValue(true, for: characteristic)
             }
         }
-        if configCharacteristic == nil { configStatus = "Settings service missing. Upload v10.2.1, then reconnect." }
         connectedArtworkReady = artworkCharacteristic != nil
         status = artworkCharacteristic == nil ? "Artwork characteristic missing" : "Ready — play YouTube Music"
         scheduleLookup()
@@ -382,25 +298,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     func peripheral(_ peripheral: CBPeripheral,
                     didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard self.peripheral?.identifier == peripheral.identifier else { return }
-        if characteristic.uuid == BridgeUUID.config, let error = error {
-            configStatus = "Settings read failed: " + error.localizedDescription
-            return
-        }
         guard error == nil, let bytes = characteristic.value else { return }
-        if characteristic.uuid == BridgeUUID.config {
-            guard let settings = DisplayConfig(bytes) else {
-                configStatus = "Invalid settings packet (" + String(bytes.count) + " bytes)"
-                return
-            }
-            configAvailable = true
-            if let wanted = configRequested {
-                if settings == wanted {
-                    configTimeout?.cancel(); configRequested = nil; configStatus = "Settings confirmed by display"
-                } else { return }
-            } else { configStatus = "Settings synchronized" }
-            displayConfig = settings
-            return
-        }
         if characteristic.uuid == BridgeUUID.cache {
             guard bytes.count == 9 else { return }
             displayCacheKey = readLE(bytes, offset: 1, count: 8)
@@ -446,7 +344,6 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             lastBLEUpdate = "Notification setup failed: \(error.localizedDescription)"
             return
         }
-        if characteristic.uuid == BridgeUUID.config { if characteristic.isNotifying { peripheral.readValue(for: characteristic) }; return }
         if characteristic.uuid == BridgeUUID.ack { if characteristic.isNotifying { scheduleLookup() }; return }
         if characteristic.uuid == BridgeUUID.cache { if characteristic.isNotifying { peripheral.readValue(for: characteristic) }; return }
         if characteristic.isNotifying {
@@ -857,10 +754,6 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                     didWriteValueFor characteristic: CBCharacteristic,
                     error: Error?) {
         guard self.peripheral?.identifier == peripheral.identifier else { return }
-        if characteristic.uuid == BridgeUUID.config {
-            if let error = error { configTimeout?.cancel(); configRequested = nil; configStatus = "Settings failed: \(error.localizedDescription)" }
-            return
-        }
         guard characteristic.uuid == BridgeUUID.artwork, !packetQueue.isEmpty else { return }
         if let error = error {
             finishTransfer("BLE send error: \(error.localizedDescription)")
@@ -877,48 +770,12 @@ struct ContentView: View {
     @State private var pickedImage: PhotosPickerItem?
     @State private var artworkKey: UInt64 = 0
     @State private var showPhotoPicker = false
-    @State private var showSettings = false
     @State private var confirmClear = false
-
-    private var remoteSettings: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(bridge.configStatus).font(.caption)
-            Button("Refresh connection / settings") { bridge.refreshConfig() }.buttonStyle(.bordered)
-                .disabled(!bridge.isConnected)
-            Group {
-            Picker("Mode", selection: $bridge.displayConfig.mode) {
-                Text("Vinyl").tag(0); Text("Album").tag(1)
-            }.pickerStyle(.segmented)
-            Text("Brightness: \(bridge.displayConfig.brightness)%")
-            Slider(value: Binding(get: { Double(bridge.displayConfig.brightness) }, set: { bridge.displayConfig.brightness = Int($0) }), in: 10...100, step: 5)
-            Picker("RPM", selection: $bridge.displayConfig.rpm) {
-                Text("6").tag(0); Text("12").tag(1); Text("20").tag(2); Text("33⅓").tag(3)
-            }.pickerStyle(.segmented)
-            Picker("Finish", selection: $bridge.displayConfig.finish) {
-                ForEach(Array(["Classic black", "Champagne", "Silver", "Smoked", "Album color", "Ice blue", "Marbled silver"].enumerated()), id: \.offset) { item in Text(item.element).tag(item.offset) }
-            }
-            Picker("Palette", selection: $bridge.displayConfig.palette) {
-                ForEach(Array(["Automatic", "Champagne", "Silver", "Navy", "Rose"].enumerated()), id: \.offset) { item in Text(item.element).tag(item.offset) }
-            }
-            Toggle("Crossfade", isOn: $bridge.displayConfig.crossfade)
-            Toggle("Still display", isOn: $bridge.displayConfig.still)
-            Toggle("Vinyl ambient lighting", isOn: $bridge.displayConfig.ambient)
-            Toggle("Wavy progress", isOn: $bridge.displayConfig.wave)
-            Toggle("Edge lighting", isOn: $bridge.displayConfig.edge)
-            Toggle("Adaptive frame interval", isOn: $bridge.displayConfig.adaptive)
-            Stepper("Sleep after pause: " + (bridge.displayConfig.sleep == 0 ? "Off" : "\(bridge.displayConfig.sleep) min"), value: $bridge.displayConfig.sleep, in: 0...60, step: 5)
-            HStack {
-                Button("Refresh") { bridge.refreshConfig() }.buttonStyle(.bordered)
-                Button("Apply settings") { bridge.applyConfig() }.buttonStyle(.borderedProminent)
-            }
-            }.disabled(!bridge.configAvailable)
-        }
-    }
 
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                Text("S3 Music Display v10.2.1")
+                Text("S3 Music Display v10.3")
                     .font(.largeTitle.bold())
                 Text(bridge.status)
                     .font(.subheadline)
@@ -977,7 +834,6 @@ struct ContentView: View {
                     }
                 }
                 Toggle("Try MusicBrainz if iTunes has no match", isOn: $bridge.alternativeArt)
-                DisclosureGroup("Remote display settings", isExpanded: $showSettings) { remoteSettings }
                 DisclosureGroup("iPhone artwork cache") {
                     Text(bridge.cacheInfo).font(.caption)
                     Button("Inspect cache") { bridge.inspectPhoneCache() }
