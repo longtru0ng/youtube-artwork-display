@@ -28,14 +28,13 @@ struct DisplayConfig: Equatable {
     var ambient = true
     var wave = true
     var edge = false
-    var immersive = false
     var adaptive = false
     var sleep = 0
     var bytes: Data {
         var flags = 0
         if crossfade { flags |= 1 }; if still { flags |= 2 }
         if ambient { flags |= 4 }; if wave { flags |= 8 }
-        if edge { flags |= 16 }; if immersive { flags |= 32 }; if adaptive { flags |= 64 }
+        if edge { flags |= 16 }; if adaptive { flags |= 64 }
         return Data([1, UInt8(clamping: mode), UInt8(clamping: brightness), UInt8(clamping: rpm), UInt8(clamping: finish), UInt8(clamping: palette), UInt8(flags), UInt8(clamping: sleep)])
     }
     init() {}
@@ -44,7 +43,7 @@ struct DisplayConfig: Equatable {
         guard b.count == 8, b[0] == 1, b[1] <= 1, (10...100).contains(b[2]), b[3] <= 3, b[4] <= 6, b[5] <= 4, b[6] < 128, b[7] <= 60 else { return nil }
         mode = Int(b[1]); brightness = Int(b[2]); rpm = Int(b[3]); finish = Int(b[4]); palette = Int(b[5]); sleep = Int(b[7])
         crossfade = b[6] & 1 != 0; still = b[6] & 2 != 0; ambient = b[6] & 4 != 0; wave = b[6] & 8 != 0
-        edge = b[6] & 16 != 0; immersive = b[6] & 32 != 0; adaptive = b[6] & 64 != 0
+        edge = b[6] & 16 != 0; adaptive = b[6] & 64 != 0
     }
 }
 final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
@@ -112,7 +111,18 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     }
 
     func refreshConfig() {
-        if let p = peripheral, let ch = configCharacteristic { p.readValue(for: ch) }
+        guard let p = peripheral, isConnected else {
+            configStatus = "Display not connected. Use Connect New Display."
+            return
+        }
+        configStatus = "Reading display settings…"
+        if let ch = configCharacteristic {
+            p.readValue(for: ch)
+        } else if let service = p.services?.first(where: { $0.uuid == BridgeUUID.service }) {
+            p.discoverCharacteristics(nil, for: service)
+        } else {
+            p.discoverServices([BridgeUUID.service])
+        }
     }
 
     private func resetConfig() {
@@ -328,7 +338,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             status = "Bridge service not found"
             return
         }
-        peripheral.discoverCharacteristics([BridgeUUID.title, BridgeUUID.artist, BridgeUUID.artwork, BridgeUUID.cache, BridgeUUID.ack, BridgeUUID.config], for: service)
+        peripheral.discoverCharacteristics(nil, for: service)
     }
 
     func peripheral(_ peripheral: CBPeripheral,
@@ -363,6 +373,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 peripheral.setNotifyValue(true, for: characteristic)
             }
         }
+        if configCharacteristic == nil { configStatus = "Settings service missing. Upload v10.2.1, then reconnect." }
         connectedArtworkReady = artworkCharacteristic != nil
         status = artworkCharacteristic == nil ? "Artwork characteristic missing" : "Ready — play YouTube Music"
         scheduleLookup()
@@ -370,9 +381,17 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
     func peripheral(_ peripheral: CBPeripheral,
                     didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard self.peripheral?.identifier == peripheral.identifier, error == nil, let bytes = characteristic.value else { return }
+        guard self.peripheral?.identifier == peripheral.identifier else { return }
+        if characteristic.uuid == BridgeUUID.config, let error = error {
+            configStatus = "Settings read failed: " + error.localizedDescription
+            return
+        }
+        guard error == nil, let bytes = characteristic.value else { return }
         if characteristic.uuid == BridgeUUID.config {
-            guard let settings = DisplayConfig(bytes) else { return }
+            guard let settings = DisplayConfig(bytes) else {
+                configStatus = "Invalid settings packet (" + String(bytes.count) + " bytes)"
+                return
+            }
             configAvailable = true
             if let wanted = configRequested {
                 if settings == wanted {
@@ -864,6 +883,9 @@ struct ContentView: View {
     private var remoteSettings: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(bridge.configStatus).font(.caption)
+            Button("Refresh connection / settings") { bridge.refreshConfig() }.buttonStyle(.bordered)
+                .disabled(!bridge.isConnected)
+            Group {
             Picker("Mode", selection: $bridge.displayConfig.mode) {
                 Text("Vinyl").tag(0); Text("Album").tag(1)
             }.pickerStyle(.segmented)
@@ -883,20 +905,20 @@ struct ContentView: View {
             Toggle("Vinyl ambient lighting", isOn: $bridge.displayConfig.ambient)
             Toggle("Wavy progress", isOn: $bridge.displayConfig.wave)
             Toggle("Edge lighting", isOn: $bridge.displayConfig.edge)
-            Toggle("Immersive mode", isOn: $bridge.displayConfig.immersive)
             Toggle("Adaptive frame interval", isOn: $bridge.displayConfig.adaptive)
             Stepper("Sleep after pause: " + (bridge.displayConfig.sleep == 0 ? "Off" : "\(bridge.displayConfig.sleep) min"), value: $bridge.displayConfig.sleep, in: 0...60, step: 5)
             HStack {
                 Button("Refresh") { bridge.refreshConfig() }.buttonStyle(.bordered)
                 Button("Apply settings") { bridge.applyConfig() }.buttonStyle(.borderedProminent)
             }
-        }.disabled(!bridge.configAvailable)
+            }.disabled(!bridge.configAvailable)
+        }
     }
 
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                Text("S3 Music Display v10.2")
+                Text("S3 Music Display v10.2.1")
                     .font(.largeTitle.bold())
                 Text(bridge.status)
                     .font(.subheadline)
