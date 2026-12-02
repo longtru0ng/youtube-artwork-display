@@ -3,7 +3,7 @@ name: Build unsigned iPhone app
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, v10-fastble]
 
 permissions:
   contents: read
@@ -41,10 +41,10 @@ jobs:
           mkdir -p ipa/Payload
           cp -R "$APP" ipa/Payload/
           cd ipa
-          zip -qr ../S3MusicArtwork-unsigned.ipa Payload
+          zip -qr ../S3MusicArtwork-v6-FastBLE-unsigned.ipa Payload
       - name: Downloadable result
         uses: actions/upload-artifact@v4
         with:
-          name: S3MusicArtwork-unsigned-IPA
-          path: S3MusicArtwork-unsigned.ipa
+          name: S3MusicArtwork-v6-FastBLE-IPA
+          path: S3MusicArtwork-v6-FastBLE-unsigned.ipa
           if-no-files-found: error
