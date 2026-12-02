@@ -56,7 +56,6 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     private var previewRenderToken: UInt16?
     private var previewRenderKey: UInt64 = 0
     private var previewRenderStart = Date()
-    private var writesStarted = Date()
     private var controlInFlight = false
     private var subscriptionRetries = 0
     private var readinessWork: DispatchWorkItem?
@@ -162,11 +161,9 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         }
 
         status = "Scanning for S3 Music..."
-        // Unfiltered scanning is needed for first setup while app is visible.
-        // iOS requires a UUID filter for scanning in the background.
-        let background = UIApplication.shared.applicationState != .active
+        // Filter the new service so an old S3 Music display cannot be selected.
         central.scanForPeripherals(
-            withServices: background ? [BridgeUUID.service] : nil,
+            withServices: [BridgeUUID.service],
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
         )
     }
@@ -431,6 +428,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                     error: Error?) {
         if let error = error {
             lastBLEUpdate = "Notification setup failed: \(error.localizedDescription)"
+            checkTurboReady(); scheduleReadinessCheck()
             return
         }
         if characteristic.uuid == BridgeUUID.ack || characteristic.uuid == BridgeUUID.rxAck { checkTurboReady(); return }
@@ -921,7 +919,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         ackTimeout?.cancel()
         fallbackActive = false; benchmarkActive = benchmark
         activeJPEG = jpeg; activeKey = key; artworkBytes = jpeg.count
-        transferStart = Date(); writesStarted = transferStart
+        transferStart = Date()
         packetQueue = []; packetIndex = 0; controlInFlight = false
         receivedResult = nil; renderedResult = nil; rxReported = false
         rxMillis = 0; rxByteCount = 0
@@ -1014,6 +1012,15 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
     private func transferFailed(_ message: String) {
         ackTimeout?.cancel()
+        if controlInFlight || packetIndex < packetQueue.count {
+            // Do not start another packet stream while an ATT completion is outstanding.
+            status = message + " — reconnecting"
+            if benchmarkActive { benchmarkStatus = message }
+            turboReady = false
+            if let p = peripheral { central.cancelPeripheralConnection(p) }
+            resetTransfer()
+            return
+        }
         if benchmarkActive { benchmarkStatus = message; finishTransfer(message); return }
         if previewActive || fallbackActive { finishTransfer(message); return }
         guard !retried, let jpeg = activeJPEG, activeKey == 0 || activeKey == trackKey(), turboReady,
