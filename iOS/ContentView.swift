@@ -36,6 +36,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     private var titleCharacteristic: CBCharacteristic?
     private var artistCharacteristic: CBCharacteristic?
     private var pendingJPEG: Data?
+    private var pendingPreview: Data?
     private var pendingKey: UInt64 = 0
     private var cacheCharacteristic: CBCharacteristic?
     private var ackCharacteristic: CBCharacteristic?
@@ -55,10 +56,8 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     private var networkTask: URLSessionDataTask?
     private var lookupTask: Task<Void, Never>?
     @Published var performance = "No artwork timings yet"
-    @Published var previewEnabled = false
     private var lookupStarted = Date()
     private var albumHits = 0
-    private var lastFullTransferSeconds: Double = 0
     private var previewActive = false
     private var catalogURLs: [String: CatalogMatch] = [:]
     private var cacheKey = ""
@@ -77,6 +76,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         guard data.count <= 25_000_000, let original = UIImage(data: data) else { status = "Cannot read selected image"; return }
         lookupWork?.cancel(); networkTask?.cancel(); lookupTask?.cancel(); lookupID += 1
         pendingJPEG = nil
+        pendingPreview = nil
         let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.opaque = true
         let size = CGSize(width: 300, height: 300)
         let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
@@ -317,6 +317,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 networkTask?.cancel(); lookupTask?.cancel()
                 lookupID += 1
                 pendingJPEG = nil
+                pendingPreview = nil
                 status = "Artwork already on display"
             }
             return
@@ -366,6 +367,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         lookupID += 1
         networkTask?.cancel(); lookupTask?.cancel()
         pendingJPEG = nil
+        pendingPreview = nil
         guard connectedArtworkReady, !title.isEmpty, !artist.isEmpty else { return }
         let work = DispatchWorkItem { [weak self] in self?.findCover() }
         lookupWork = work
@@ -381,6 +383,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         lookupID += 1
         networkTask?.cancel(); lookupTask?.cancel()
         pendingJPEG = nil
+        pendingPreview = nil
         let id = lookupID
         cover = nil
         matchedSong = ""
@@ -396,7 +399,8 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             cover = image
             matchedSong = title + " — " + artist
             status = "Cached artwork"
-            sendJPEG(data)
+            performance = "iPhone track cache hit"
+            sendCover(data, preview: makePreview(image))
             return
         }
         lookupStarted = Date()
@@ -502,7 +506,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 self.performance = "Catalog: \(lookupMs) ms · Album reuse: \(self.albumHits)"
                 self.cover = image
                 self.status = "Verified album artwork reused"
-                self.sendJPEG(data)
+                self.sendCover(data, preview: self.makePreview(image))
                 self.writeCache(data, key: self.cacheKey)
                 return
             }
@@ -559,7 +563,6 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
     private func downloadCover(_ url: URL, id: Int, albumKey: String? = nil) {
         let downloadStarted = Date()
-        let usePreview = previewEnabled && lastFullTransferSeconds > 1.0
         status = "Downloading matched cover on iPhone..."
         networkTask = URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
             guard let self = self, let data = data, let original = UIImage(data: data) else {
@@ -577,21 +580,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 DispatchQueue.main.async { if id == self.lookupID { self.status = "JPEG could not fit the display's 30 KB limit" } }
                 return
             }
-            // Preview is made from the actual cover, never a second search or predicted track.
-            var preview: Data?
-            if usePreview && jpeg.count >= 15000 {
-                let format = UIGraphicsImageRendererFormat()
-                format.scale = 1; format.opaque = true
-                let size = CGSize(width: 96, height: 96)
-                let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
-                    small.draw(in: CGRect(origin: .zero, size: size))
-                }
-                for q: CGFloat in [0.6, 0.35, 0.15] {
-                    if let bytes = image.jpegData(compressionQuality: q), bytes.count <= 4000 {
-                        preview = bytes; break
-                    }
-                }
-            }
+            let preview = self.makePreview(small)
             DispatchQueue.main.async {
                 guard id == self.lookupID else { return }
                 self.cover = small
@@ -718,22 +707,50 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         packetQueue = []
         packetIndex = 0
         pendingJPEG = nil
+        pendingPreview = nil
         activeJPEG = nil
         ackResult = nil
         fastTransfer = false
+        previewActive = false
+    }
+
+    // Always generate a small image for a cover that needs a BLE transfer.
+    // A full-resolution ESP32 cache hit is still faster than sending a preview.
+    private func makePreview(_ source: UIImage) -> Data? {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1; format.opaque = true
+        let size = CGSize(width: 96, height: 96)
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            source.draw(in: CGRect(origin: .zero, size: size))
+        }
+        var smallest: Data?
+        for q: CGFloat in [0.6, 0.35, 0.15, 0.05, 0.0] {
+            if let bytes = image.jpegData(compressionQuality: q), bytes.count <= 30000 {
+                if smallest == nil || bytes.count < smallest!.count { smallest = bytes }
+                if bytes.count <= 4000 { return bytes }
+            }
+        }
+        return smallest
     }
 
     private func sendCover(_ jpeg: Data, preview: Data?) {
         let key = trackKey()
-        guard let preview = preview, key != 0, packetQueue.isEmpty,
+        guard let preview = preview, key != 0,
               peripheral != nil, artworkCharacteristic != nil,
               ackCharacteristic?.isNotifying == true,
               !(displayCacheHit && displayCacheKey == key) else {
             sendJPEG(jpeg); return
         }
+        if !packetQueue.isEmpty {
+            pendingJPEG = jpeg
+            pendingPreview = preview
+            pendingKey = key
+            return
+        }
         // Preview is keyed; firmware won't persist artwork smaller than 300x300.
         // Only one image can be in flight. Final cover is queued for the same track.
         pendingJPEG = jpeg
+        pendingPreview = nil // This queued image is already the final stage.
         pendingKey = key
         retried = true // never retry a preview; send final cover instead
         previewActive = true
@@ -756,6 +773,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         }
         if !packetQueue.isEmpty {
             pendingJPEG = jpeg
+            pendingPreview = nil
             pendingKey = k
             return
         }
@@ -803,7 +821,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         var finish = Data([fastTransfer ? 0x13 : 0x03])
         if fastTransfer { appendLE(UInt64(transferToken), count: 2, to: &finish) }
         packetQueue.append(finish)
-        status = "Sending \(jpeg.count) bytes — \(fastNoResponse ? "fast BLE" : "reliable BLE")"
+        status = "Sending \(previewActive ? "96 px preview" : "full cover") · \(jpeg.count) bytes — \(fastNoResponse ? "fast BLE" : "reliable BLE")"
         sendNextPacket()
     }
 
@@ -846,9 +864,10 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         ackTimeout?.cancel()
         if ackResult == true {
             let elapsed = Date().timeIntervalSince(transferStart)
-            if !previewActive {
-                lastFullTransferSeconds = elapsed
-                performance += String(format: " · BLE + decode ACK: %.0f ms", elapsed * 1000)
+            if previewActive {
+                performance += String(format: " · 96 px preview: %.0f ms", elapsed * 1000)
+            } else {
+                performance += String(format: " · 300 px final: %.0f ms", elapsed * 1000)
             }
             finishTransfer(String(format: "Display verified %d bytes in %.2f s", artworkBytes, elapsed))
         } else if !retried, let jpeg = activeJPEG, activeKey == 0 || activeKey == trackKey() {
@@ -869,8 +888,13 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         previewActive = false
         if let next = pendingJPEG {
             let key = pendingKey
+            let preview = pendingPreview
             pendingJPEG = nil
-            if key == 0 || key == trackKey() { sendJPEG(next, key: key) }
+            pendingPreview = nil
+            if key == 0 || key == trackKey() {
+                if let preview = preview { sendCover(next, preview: preview) }
+                else { sendJPEG(next, key: key) }
+            }
         }
     }
 
@@ -899,7 +923,7 @@ struct ContentView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                Text("S3 Music Display v10.4")
+                Text("S3 Music Display v10.4.2")
                     .font(.largeTitle.bold())
                 Text(bridge.status)
                     .font(.subheadline)
@@ -958,8 +982,7 @@ struct ContentView: View {
                         }
                     }
                 }
-                Toggle("Preview cover on slow BLE", isOn: $bridge.previewEnabled)
-                Text("Optional 96 px preview before the full cover, only after a slow transfer. Off by default.").font(.caption).foregroundStyle(.secondary)
+                Text("96 × 96 preview first · 300 × 300 final cover · automatic on cache misses").font(.caption).foregroundStyle(.secondary)
                 Toggle("Try MusicBrainz if iTunes has no match", isOn: $bridge.alternativeArt)
                 DisclosureGroup("iPhone artwork cache") {
                     Text(bridge.cacheInfo).font(.caption)
