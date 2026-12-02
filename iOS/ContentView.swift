@@ -5,6 +5,7 @@ import SwiftUI
 import CoreBluetooth
 import UIKit
 import CryptoKit
+import UniformTypeIdentifiers
 
 private enum BridgeUUID {
     static let service = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001000")
@@ -13,6 +14,18 @@ private enum BridgeUUID {
     static let artwork = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001003")
     static let cache = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001004")
     static let ack = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001005")
+    static let prefetch = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001006")
+}
+
+private struct PlaylistTrack: Codable {
+    var title: String
+    var artist: String
+    var artworkURL: String?
+}
+
+private struct PlaylistManifest: Codable {
+    var name: String
+    var tracks: [PlaylistTrack]
 }
 
 final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
@@ -54,8 +67,251 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     private var networkTask: URLSessionDataTask?
     private var cacheKey = ""
 
+    @Published var playlistName = "No playlist imported"
+    @Published var playlistCount = 0
+    @Published var prefetchStatus = "Import a playlist JSON to get started"
+    @Published var prefetchEnabled = true {
+        didSet { invalidatePrefetch(); schedulePrefetch() }
+    }
+    @Published var lookAhead = 5 {
+        didSet { invalidatePrefetch(); schedulePrefetch() }
+    }
+    @Published var prefetchSavedCount = 0
+    private var playlist: PlaylistManifest?
+    private var prefetchSupported = false
+    private var foregroundSettled = false
+    private var prefetchEpoch = 0
+    private var prefetchTask: Task<Void, Never>?
+    private var prefetchWork: DispatchWorkItem?
+    private var prefetchSent: Set<UInt64> = []
+    private var prefetchFailed: Set<UInt64> = []
+    private var activePrefetch = false
+    private var activePrefetchEpoch = 0
+    private var activeLookupID = 0
+
+    private func playlistURL() -> URL? {
+        guard let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: nil)
+        return root.appendingPathComponent("playlist-v11.json")
+    }
+
+    private func validatePlaylist(_ data: Data) throws -> PlaylistManifest {
+        guard data.count <= 2_000_000 else { throw NSError(domain: "Playlist", code: 1, userInfo: [NSLocalizedDescriptionKey: "Playlist file exceeds 2 MB"]) }
+        let manifest = try JSONDecoder().decode(PlaylistManifest.self, from: data)
+        let trim = CharacterSet(charactersIn: " \t\r\n\u{000B}\u{000C}")
+        let tracks = manifest.tracks.prefix(500).compactMap { raw -> PlaylistTrack? in
+            let t = raw.title.trimmingCharacters(in: trim)
+            let a = raw.artist.trimmingCharacters(in: trim)
+            guard !t.isEmpty, !a.isEmpty, t.utf8.count <= 200, a.utf8.count <= 200 else { return nil }
+            return PlaylistTrack(title: t, artist: a, artworkURL: raw.artworkURL.flatMap { trustedArtworkURL($0)?.absoluteString })
+        }
+        guard !tracks.isEmpty else { throw NSError(domain: "Playlist", code: 2, userInfo: [NSLocalizedDescriptionKey: "No usable title/artist pairs"]) }
+        return PlaylistManifest(name: String(manifest.name.prefix(160)), tracks: tracks)
+    }
+
+    private func applyPlaylist(_ manifest: PlaylistManifest) {
+        invalidatePrefetch()
+        playlist = manifest
+        playlistName = manifest.name
+        playlistCount = manifest.tracks.count
+        prefetchSent.removeAll()
+        prefetchFailed.removeAll()
+        prefetchSavedCount = 0
+        prefetchStatus = "Playlist ready. Play a song in order."
+        schedulePrefetch()
+    }
+
+    private func restorePlaylist() {
+        if let url = playlistURL(), let data = try? Data(contentsOf: url),
+           let manifest = try? validatePlaylist(data) {
+            applyPlaylist(manifest)
+        }
+    }
+
+    func importPlaylist(_ url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 2_000_000 {
+                throw NSError(domain: "Playlist", code: 1, userInfo: [NSLocalizedDescriptionKey: "Playlist file exceeds 2 MB"])
+            }
+            let manifest = try validatePlaylist(Data(contentsOf: url))
+            guard let dest = playlistURL() else { throw NSError(domain: "Playlist", code: 3, userInfo: [NSLocalizedDescriptionKey: "App storage unavailable"]) }
+            try JSONEncoder().encode(manifest).write(to: dest, options: .atomic)
+            applyPlaylist(manifest)
+        } catch {
+            prefetchStatus = "Import failed: \(error.localizedDescription)"
+        }
+    }
+
+    func clearPlaylist() {
+        invalidatePrefetch()
+        if let url = playlistURL() { try? FileManager.default.removeItem(at: url) }
+        playlist = nil
+        playlistName = "No playlist imported"
+        playlistCount = 0
+        prefetchSent.removeAll()
+        prefetchFailed.removeAll()
+        prefetchSavedCount = 0
+        prefetchStatus = "Playlist removed (SD artwork retained)"
+    }
+
+    func retryPrefetch() {
+        invalidatePrefetch()
+        prefetchSent.removeAll()
+        prefetchFailed.removeAll()
+        prefetchSavedCount = 0
+        schedulePrefetch()
+    }
+
+    private func invalidatePrefetch() {
+        prefetchEpoch += 1
+        prefetchWork?.cancel()
+        prefetchWork = nil
+        prefetchTask?.cancel()
+        prefetchTask = nil
+    }
+
+    private func foregroundReady() {
+        foregroundSettled = true
+        schedulePrefetch()
+    }
+
+    private func schedulePrefetch() {
+        prefetchWork?.cancel()
+        guard prefetchEnabled, playlist != nil else { return }
+        guard isConnected, prefetchSupported, ackCharacteristic?.isNotifying == true else {
+            prefetchStatus = "Requires v11 display firmware and mounted microSD"
+            return
+        }
+        guard foregroundSettled, packetQueue.isEmpty, pendingJPEG == nil, prefetchTask == nil else { return }
+        let epoch = prefetchEpoch
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.prefetchEpoch == epoch else { return }
+            self.prefetchWork = nil
+            self.startPrefetch()
+        }
+        prefetchWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+    }
+
+    private func startPrefetch() {
+        guard prefetchEnabled, prefetchSupported, isConnected, foregroundSettled,
+              ackCharacteristic?.isNotifying == true, packetQueue.isEmpty,
+              pendingJPEG == nil, prefetchTask == nil, let manifest = playlist else { return }
+        let current = trackKey()
+        guard current != 0 else { return }
+        let exact = manifest.tracks.firstIndex { trackKey(title: $0.title, artist: $0.artist) == current }
+        let equivalent = manifest.tracks.indices.filter {
+            clean(manifest.tracks[$0].title) == clean(title) && clean(manifest.tracks[$0].artist) == clean(artist)
+        }
+        guard let index = exact ?? (equivalent.count == 1 ? equivalent.first : nil) else {
+            prefetchStatus = "Current track not matched in imported playlist"
+            return
+        }
+        let end = min(manifest.tracks.count, index + 1 + max(1, min(10, lookAhead)))
+        let following = manifest.tracks[(index + 1)..<end].filter {
+            trackKey(title: $0.title, artist: $0.artist) != current
+        }
+        guard let next = following.first(where: {
+            let k = trackKey(title: $0.title, artist: $0.artist)
+            return k != 0 && !prefetchSent.contains(k) && !prefetchFailed.contains(k)
+        }) else {
+            let hits = Set(following.map { trackKey(title: $0.title, artist: $0.artist) }).intersection(prefetchSent).count
+            let misses = Set(following.map { trackKey(title: $0.title, artist: $0.artist) }).intersection(prefetchFailed).count
+            prefetchStatus = following.isEmpty ? "End of playlist" : "\(hits) upcoming covers saved" + (misses > 0 ? " · \(misses) unavailable" : "")
+            return
+        }
+        let key = trackKey(title: next.title, artist: next.artist)
+        let epoch = prefetchEpoch
+        prefetchStatus = "Preparing: \(next.title)"
+        prefetchTask = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            let data = await self.fetchPrefetchArtwork(next)
+            guard !Task.isCancelled, self.prefetchEpoch == epoch else { return }
+            self.prefetchTask = nil
+            guard self.foregroundSettled, self.packetQueue.isEmpty, self.pendingJPEG == nil,
+                  self.prefetchSupported, self.prefetchEnabled, self.isConnected else {
+                self.schedulePrefetch()
+                return
+            }
+            guard let data = data else {
+                self.prefetchFailed.insert(key)
+                self.schedulePrefetch()
+                return
+            }
+            self.retried = false
+            self.beginTransfer(data, key: key, reliable: false, prefetch: true)
+        }
+    }
+
+    private func trustedArtworkURL(_ value: String) -> URL? {
+        guard let url = URL(string: value), url.scheme == "https", url.user == nil, url.password == nil,
+              let host = url.host?.lowercased() else { return nil }
+        let allowed = ["googleusercontent.com", "ggpht.com", "ytimg.com", "mzstatic.com"]
+        return allowed.contains(where: { host == $0 || host.hasSuffix("." + $0) }) ? url : nil
+    }
+
+    @MainActor private func downloadPlaylistJPEG(_ url: URL) async -> Data? {
+        guard !Task.isCancelled else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 18
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              !Task.isCancelled, let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let final = http.url, trustedArtworkURL(final.absoluteString) != nil,
+              data.count <= 5_000_000, let original = UIImage(data: data) else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let size = CGSize(width: 300, height: 300)
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            UIColor.black.setFill()
+            UIRectFill(CGRect(origin: .zero, size: size))
+            let factor = max(300 / max(1, original.size.width), 300 / max(1, original.size.height))
+            let w = original.size.width * factor, h = original.size.height * factor
+            original.draw(in: CGRect(x: (300-w)/2, y: (300-h)/2, width: w, height: h))
+        }
+        return fitJPEG(image)
+    }
+
+    @MainActor private func fetchPrefetchArtwork(_ track: PlaylistTrack) async -> Data? {
+        let key = clean(track.title) + "\n" + clean(track.artist)
+        if let cached = readCache(key), let image = UIImage(data: cached),
+           image.size.width == 300, image.size.height == 300 { return cached }
+        if let text = track.artworkURL, let url = trustedArtworkURL(text),
+           let jpeg = await downloadPlaylistJPEG(url) {
+            if !Task.isCancelled { writeCache(jpeg, key: key); return jpeg }
+            return nil
+        }
+        // The imported YouTube Music cover is preferred. iTunes is a conservative fallback.
+        for country in ["US", "VN"] {
+            guard !Task.isCancelled else { return nil }
+            var components = URLComponents(string: "https://itunes.apple.com/search")!
+            components.queryItems = [URLQueryItem(name:"term", value:track.title + " " + track.artist),
+                                     URLQueryItem(name:"media",value:"music"), URLQueryItem(name:"entity",value:"song"),
+                                     URLQueryItem(name:"country",value:country), URLQueryItem(name:"limit",value:"15")]
+            guard let url = components.url else { continue }
+            var request = URLRequest(url:url); request.timeoutInterval = 18
+            guard let (data, response) = try? await URLSession.shared.data(for:request),
+                  !Task.isCancelled, let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let object = try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+                  let results = object["results"] as? [[String:Any]] else { continue }
+            guard let result = results.first(where: {
+                clean($0["trackName"] as? String ?? "") == clean(track.title) &&
+                clean($0["artistName"] as? String ?? "") == clean(track.artist)
+            }), let address = result["artworkUrl100"] as? String,
+              let imageURL = trustedArtworkURL(address.replacingOccurrences(of:"100x100bb",with:"300x300bb")),
+              let jpeg = await downloadPlaylistJPEG(imageURL) else { continue }
+            if !Task.isCancelled { writeCache(jpeg,key:key); return jpeg }
+            return nil
+        }
+        return nil
+    }
+
+
     override init() {
         super.init()
+        restorePlaylist()
         central = CBCentralManager(delegate: self, queue: nil, options: [CBCentralManagerOptionRestoreIdentifierKey: "com.s3musicdemo.artwork.central"])
     }
 
@@ -95,6 +351,10 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
     func connectNewDisplay() {
         guard central.state == .poweredOn else { return }
+        invalidatePrefetch()
+        prefetchSupported = false
+        foregroundSettled = false
+        prefetchSent.removeAll(); prefetchFailed.removeAll(); prefetchSavedCount = 0
         lookupWork?.cancel()
         networkTask?.cancel()
         lookupID += 1
@@ -166,6 +426,9 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         guard self.peripheral?.identifier == peripheral.identifier else { return }
         // Clear stale identifiers so foreground scanning can find the board again.
         UserDefaults.standard.removeObject(forKey: "lastESP32ID")
+        invalidatePrefetch()
+        prefetchSupported = false; foregroundSettled = false
+        prefetchSent.removeAll(); prefetchFailed.removeAll(); prefetchSavedCount = 0
         status = "Connection failed: \(error?.localizedDescription ?? "unknown")"
         self.peripheral = nil
         artworkCharacteristic = nil
@@ -182,6 +445,9 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     func centralManager(_ central: CBCentralManager,
                         didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         guard self.peripheral?.identifier == peripheral.identifier else { return }
+        invalidatePrefetch()
+        prefetchSupported = false; foregroundSettled = false
+        prefetchSent.removeAll(); prefetchFailed.removeAll(); prefetchSavedCount = 0
         status = "Disconnected. Scanning again..."
         self.peripheral = nil
         artworkCharacteristic = nil
@@ -211,7 +477,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             status = "Bridge service not found"
             return
         }
-        peripheral.discoverCharacteristics([BridgeUUID.title, BridgeUUID.artist, BridgeUUID.artwork, BridgeUUID.cache, BridgeUUID.ack], for: service)
+        peripheral.discoverCharacteristics([BridgeUUID.title, BridgeUUID.artist, BridgeUUID.artwork, BridgeUUID.cache, BridgeUUID.ack, BridgeUUID.prefetch], for: service)
     }
 
     func peripheral(_ peripheral: CBPeripheral,
@@ -236,6 +502,9 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 peripheral.setNotifyValue(true, for: characteristic)
                 peripheral.readValue(for: characteristic)
             }
+            if characteristic.uuid == BridgeUUID.prefetch {
+                peripheral.readValue(for: characteristic)
+            }
             if characteristic.uuid == BridgeUUID.ack {
                 ackCharacteristic = characteristic
                 peripheral.setNotifyValue(true, for: characteristic)
@@ -249,6 +518,11 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     func peripheral(_ peripheral: CBPeripheral,
                     didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard self.peripheral?.identifier == peripheral.identifier, error == nil, let bytes = characteristic.value else { return }
+        if characteristic.uuid == BridgeUUID.prefetch {
+            prefetchSupported = bytes.count >= 2 && bytes[0] >= 11 && bytes[1] == 1
+            schedulePrefetch()
+            return
+        }
         if characteristic.uuid == BridgeUUID.cache {
             guard bytes.count == 9 else { return }
             displayCacheKey = readLE(bytes, offset: 1, count: 8)
@@ -260,6 +534,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 lookupID += 1
                 pendingJPEG = nil
                 status = "Artwork already on display"
+                foregroundReady()
             }
             return
         }
@@ -304,6 +579,9 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     }
 
     private func scheduleLookup() {
+        invalidatePrefetch()
+        foregroundSettled = false
+        prefetchFailed.removeAll()
         lookupWork?.cancel()
         lookupID += 1
         networkTask?.cancel()
@@ -316,6 +594,8 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
     // Can also be called from the manual Search button for debugging.
     func findCover() {
+        invalidatePrefetch()
+        foregroundSettled = false
         guard !title.isEmpty, !artist.isEmpty else {
             status = "Enter a title and artist first"
             return
@@ -332,6 +612,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             if let data = readCache(key) { cover = UIImage(data: data) }
             matchedSong = title + " — " + artist
             status = "Artwork already on display — no Bluetooth transfer"
+            foregroundReady()
             return
         }
         if let data = readCache(key), let image = UIImage(data: data) {
@@ -361,7 +642,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let results = object["results"] as? [[String: Any]] else {
                 DispatchQueue.main.async {
-                    if id == self.lookupID { self.status = "Artwork search failed. Check cellular internet." }
+                    if id == self.lookupID { self.status = "Artwork search failed. Check cellular internet."; self.foregroundReady() }
                 }
                 return
             }
@@ -386,6 +667,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                     self.queryArtwork(country: "VN", id: id)
                 } else {
                     self.status = "No confident match found (US/VN catalogs)"
+                    self.foregroundReady()
                 }
             }
         }
@@ -401,7 +683,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         status = "Downloading matched cover on iPhone..."
         networkTask = URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
             guard let self = self, let data = data, let original = UIImage(data: data) else {
-                DispatchQueue.main.async { if id == self?.lookupID { self?.status = "Artwork download failed" } }
+                DispatchQueue.main.async { if id == self?.lookupID { self?.status = "Artwork download failed"; self?.foregroundReady() } }
                 return
             }
             // Match the JC3248 artwork area, in actual pixels (not Retina points).
@@ -412,7 +694,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             let renderer = UIGraphicsImageRenderer(size: size, format: format)
             let small = renderer.image { _ in original.draw(in: CGRect(origin: .zero, size: size)) }
             guard let jpeg = self.fitJPEG(small) else {
-                DispatchQueue.main.async { if id == self.lookupID { self.status = "JPEG could not fit the display's 30 KB limit" } }
+                DispatchQueue.main.async { if id == self.lookupID { self.status = "JPEG could not fit the display's 30 KB limit"; self.foregroundReady() } }
                 return
             }
             DispatchQueue.main.async {
@@ -466,6 +748,8 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     }
 
     func sendTestArtwork() {
+        invalidatePrefetch()
+        foregroundSettled = false
         lookupWork?.cancel()
         networkTask?.cancel()
         lookupID += 1
@@ -490,7 +774,9 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     }
 
     // Exact byte-compatible FNV-1a with the ESP32. No locale-dependent normalization.
-    private func trackKey() -> UInt64 {
+    private func trackKey() -> UInt64 { trackKey(title: title, artist: artist) }
+
+    private func trackKey(title: String, artist: String) -> UInt64 {
         let trim = CharacterSet(charactersIn: " \t\r\n\u{000B}\u{000C}")
         let t = title.trimmingCharacters(in: trim)
         let a = artist.trimmingCharacters(in: trim)
@@ -527,6 +813,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         activeJPEG = nil
         ackResult = nil
         fastTransfer = false
+        activePrefetch = false
     }
 
     private func sendJPEG(_ jpeg: Data, key: UInt64? = nil) {
@@ -541,6 +828,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         }
         if k != 0 && displayCacheHit && displayCacheKey == k {
             status = "Artwork already on display"
+            foregroundReady()
             return
         }
         if !packetQueue.isEmpty {
@@ -552,8 +840,12 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         beginTransfer(jpeg, key: k, reliable: false)
     }
 
-    private func beginTransfer(_ jpeg: Data, key: UInt64, reliable: Bool) {
+    private func beginTransfer(_ jpeg: Data, key: UInt64, reliable: Bool, prefetch: Bool = false) {
         guard let p = peripheral, let ch = artworkCharacteristic else { return }
+        if prefetch && (!prefetchSupported || ackCharacteristic?.isNotifying != true) { return }
+        activePrefetch = prefetch
+        activePrefetchEpoch = prefetchEpoch
+        activeLookupID = lookupID
         ackTimeout?.cancel()
         activeJPEG = jpeg
         activeKey = key
@@ -565,7 +857,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         fastTransfer = ackCharacteristic?.isNotifying == true
         fastNoResponse = fastTransfer && ch.properties.contains(.writeWithoutResponse) && !reliable
         // Acknowledged START/FINISH; flow-controlled unacknowledged data; explicit CRC result.
-        var start = Data([fastTransfer ? 0x11 : 0x01])
+        var start = Data([fastTransfer ? (prefetch ? 0x14 : 0x11) : 0x01])
         if fastTransfer {
             transferToken &+= 1
             appendLE(key, count: 8, to: &start)
@@ -591,7 +883,8 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         var finish = Data([fastTransfer ? 0x13 : 0x03])
         if fastTransfer { appendLE(UInt64(transferToken), count: 2, to: &finish) }
         packetQueue.append(finish)
-        status = "Sending \(jpeg.count) bytes — \(fastNoResponse ? "fast BLE" : "reliable BLE")"
+        if prefetch { prefetchStatus = "Saving upcoming cover to display…" }
+        else { status = "Sending \(jpeg.count) bytes — \(fastNoResponse ? "fast BLE" : "reliable BLE")" }
         sendNextPacket()
     }
 
@@ -633,27 +926,47 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     private func completeFastTransfer() {
         ackTimeout?.cancel()
         if ackResult == true {
-            finishTransfer(String(format: "Display verified %d bytes in %.2f s", artworkBytes, Date().timeIntervalSince(transferStart)))
-        } else if !retried, let jpeg = activeJPEG, activeKey == 0 || activeKey == trackKey() {
+            finishTransfer(String(format: "Display verified %d bytes in %.2f s", artworkBytes, Date().timeIntervalSince(transferStart)), verified: true)
+        } else if !retried, let jpeg = activeJPEG,
+                  (activePrefetch ? (foregroundSettled && pendingJPEG == nil && activePrefetchEpoch == prefetchEpoch && prefetchEnabled) : (activeKey == 0 || activeKey == trackKey())) {
             retried = true
-            beginTransfer(jpeg, key: activeKey, reliable: true)
+            beginTransfer(jpeg, key: activeKey, reliable: true, prefetch: activePrefetch)
         } else {
             finishTransfer("Artwork rejected or outdated — play another song or retry")
         }
     }
 
-    private func finishTransfer(_ message: String) {
-        status = message
+    private func finishTransfer(_ message: String, verified: Bool = false) {
+        let wasPrefetch = activePrefetch
+        let finishedKey = activeKey
+        let finishedEpoch = activePrefetchEpoch
+        if wasPrefetch {
+            if verified {
+                prefetchSent.insert(finishedKey)
+                prefetchSavedCount = prefetchSent.count
+                prefetchStatus = "Upcoming cover saved to microSD"
+            } else if finishedEpoch == prefetchEpoch {
+                prefetchFailed.insert(finishedKey)
+                prefetchStatus = "Upcoming cover not saved"
+            }
+        } else {
+            status = message
+            if finishedKey != 0 && finishedKey == trackKey() && activeLookupID == lookupID {
+                foregroundSettled = true
+            }
+        }
         ackTimeout?.cancel()
         packetQueue = []
         packetIndex = 0
         activeJPEG = nil
         fastTransfer = false
+        activePrefetch = false
         if let next = pendingJPEG {
             let key = pendingKey
             pendingJPEG = nil
             if key == 0 || key == trackKey() { sendJPEG(next, key: key) }
         }
+        schedulePrefetch()
     }
 
     func peripheral(_ peripheral: CBPeripheral,
@@ -673,11 +986,12 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
 struct ContentView: View {
     @StateObject private var bridge = ArtworkBridge()
+    @State private var importingPlaylist = false
 
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                Text("S3 Music Display v6")
+                Text("S3 Music Display v11")
                     .font(.largeTitle.bold())
                 Text(bridge.status)
                     .font(.subheadline)
@@ -718,11 +1032,42 @@ struct ContentView: View {
                 Button("Send Test Artwork") { bridge.sendTestArtwork() }
                     .buttonStyle(.bordered)
                     .disabled(!bridge.isConnected)
+                VStack(alignment: .leading, spacing: 12) {
+                    Label("Playlist preloading", systemImage: "square.stack")
+                        .font(.headline)
+                    Text(bridge.playlistName).font(.subheadline)
+                    if bridge.playlistCount > 0 {
+                        Text("\(bridge.playlistCount) tracks · \(bridge.prefetchSavedCount) saved this session")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Button("Import playlist JSON") { importingPlaylist = true }
+                        .buttonStyle(.borderedProminent)
+                    Toggle("Auto-preload upcoming artwork", isOn: $bridge.prefetchEnabled)
+                    Picker("Look ahead", selection: $bridge.lookAhead) {
+                        Text("3").tag(3); Text("5").tag(5); Text("10").tag(10)
+                    }.pickerStyle(.segmented)
+                    Text(bridge.prefetchStatus).font(.caption)
+                    HStack {
+                        Button("Retry window") { bridge.retryPrefetch() }
+                        Spacer()
+                        Button("Remove playlist", role: .destructive) { bridge.clearPlaylist() }
+                    }.font(.caption)
+                    Text("Play the imported playlist in order. The display cannot read YouTube Music's actual upcoming queue or shuffle order. Keep the app available for BLE and downloads.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .padding(16)
+                .background(Color.gray.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
                 Text("This app looks up matching artwork using your iPhone's internet connection. The ESP32 uses Bluetooth only.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
             .padding(22)
+        }
+        .fileImporter(isPresented: $importingPlaylist, allowedContentTypes: [.json]) { result in
+            switch result {
+            case .success(let url): bridge.importPlaylist(url)
+            case .failure(let error): bridge.prefetchStatus = "Import failed: \(error.localizedDescription)"
+            }
         }
     }
 }
