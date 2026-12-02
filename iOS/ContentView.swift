@@ -5,6 +5,7 @@ import SwiftUI
 import CoreBluetooth
 import UIKit
 import CryptoKit
+import PhotosUI
 
 private enum BridgeUUID {
     static let service = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001000")
@@ -13,8 +14,39 @@ private enum BridgeUUID {
     static let artwork = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001003")
     static let cache = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001004")
     static let ack = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001005")
+    static let config = CBUUID(string: "4A8BD2B0-A3B1-4A94-B8AD-49C2F6001007")
 }
 
+struct DisplayConfig: Equatable {
+    var mode = 0
+    var brightness = 70
+    var rpm = 1
+    var finish = 0
+    var palette = 0
+    var crossfade = true
+    var still = false
+    var ambient = true
+    var wave = true
+    var edge = false
+    var immersive = false
+    var adaptive = false
+    var sleep = 0
+    var bytes: Data {
+        var flags = 0
+        if crossfade { flags |= 1 }; if still { flags |= 2 }
+        if ambient { flags |= 4 }; if wave { flags |= 8 }
+        if edge { flags |= 16 }; if immersive { flags |= 32 }; if adaptive { flags |= 64 }
+        return Data([1, UInt8(clamping: mode), UInt8(clamping: brightness), UInt8(clamping: rpm), UInt8(clamping: finish), UInt8(clamping: palette), UInt8(flags), UInt8(clamping: sleep)])
+    }
+    init() {}
+    init?(_ data: Data) {
+        let b = Array(data)
+        guard b.count == 8, b[0] == 1, b[1] <= 1, (10...100).contains(b[2]), b[3] <= 3, b[4] <= 6, b[5] <= 4, b[6] < 128, b[7] <= 60 else { return nil }
+        mode = Int(b[1]); brightness = Int(b[2]); rpm = Int(b[3]); finish = Int(b[4]); palette = Int(b[5]); sleep = Int(b[7])
+        crossfade = b[6] & 1 != 0; still = b[6] & 2 != 0; ambient = b[6] & 4 != 0; wave = b[6] & 8 != 0
+        edge = b[6] & 16 != 0; immersive = b[6] & 32 != 0; adaptive = b[6] & 64 != 0
+    }
+}
 final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     @Published var status = "Starting Bluetooth..."
     @Published var title = ""
@@ -52,11 +84,89 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     private var connectedArtworkReady = false
     @Published var cacheStatus = "Display cache not checked"
     private var networkTask: URLSessionDataTask?
-    private var lookupTask: Task<Void, Never>?
-    @Published var performance = "No artwork timings yet"
-    private var lookupStarted = Date()
-    private var albumHits = 0
     private var cacheKey = ""
+    private var configCharacteristic: CBCharacteristic?
+    @Published var displayConfig = DisplayConfig()
+    @Published var configAvailable = false
+    @Published var configStatus = "Connect a v10.2 display"
+    @Published var alternativeArt = false
+    @Published var cacheInfo = ""
+    private var configTimeout: DispatchWorkItem?
+    private var configRequested: DisplayConfig?
+    private var lastMusicBrainz = Date.distantPast
+
+    func applyConfig() {
+        guard let p = peripheral, let ch = configCharacteristic, configAvailable, isConnected else { return }
+        configTimeout?.cancel()
+        configRequested = displayConfig
+        configStatus = "Applying settings…"
+        p.writeValue(displayConfig.bytes, for: ch, type: .withResponse)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.configRequested != nil else { return }
+            self.configRequested = nil
+            self.configStatus = "No confirmation. Check pairing and try Refresh."
+            self.refreshConfig()
+        }
+        configTimeout = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
+    }
+
+    func refreshConfig() {
+        if let p = peripheral, let ch = configCharacteristic { p.readValue(for: ch) }
+    }
+
+    private func resetConfig() {
+        configTimeout?.cancel()
+        configRequested = nil
+        configAvailable = false
+        configCharacteristic = nil
+        configStatus = "Connect a v10.2 display"
+    }
+
+    func currentTrackIdentity() -> UInt64 { trackKey() }
+
+    func replaceArtwork(_ data: Data, expectedKey: UInt64) {
+        guard expectedKey != 0, expectedKey == trackKey(), isConnected,
+              ackCharacteristic?.isNotifying == true, packetQueue.isEmpty else {
+            status = "Track changed, display disconnected, or transfer busy. Try again."
+            return
+        }
+        guard data.count <= 25_000_000, let original = UIImage(data: data) else { status = "Cannot read selected image"; return }
+        lookupWork?.cancel(); networkTask?.cancel(); lookupID += 1
+        pendingJPEG = nil
+        let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.opaque = true
+        let size = CGSize(width: 300, height: 300)
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            UIColor.black.setFill(); UIRectFill(CGRect(origin: .zero, size: size))
+            let factor = max(300 / max(1, original.size.width), 300 / max(1, original.size.height))
+            let w = original.size.width * factor, h = original.size.height * factor
+            original.draw(in: CGRect(x: (300-w)/2, y: (300-h)/2, width: w, height: h))
+        }
+        guard let jpeg = fitJPEG(image) else { status = "Selected cover could not fit 30 KB"; return }
+        let key = clean(title) + "\n" + clean(artist)
+        // Deliberately bypass a stale display cache hit. The existing fast protocol
+        // replaces the current track's cached image only if the key still matches.
+        cover = image
+        writeCache(jpeg, key: key)
+        matchedSong = "Manual artwork — " + title
+        retried = false
+        beginTransfer(jpeg, key: expectedKey, reliable: false)
+    }
+
+    func inspectPhoneCache() {
+        guard let dir = cacheDirectory(), let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey]) else { return }
+        let jpg = files.filter { $0.pathExtension == "jpg" }
+        let bytes = jpg.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        cacheInfo = "\(jpg.count) files · \(bytes / 1024) KiB (iPhone only)"
+    }
+
+    func clearPhoneCache() {
+        guard packetQueue.isEmpty, let dir = cacheDirectory(),
+              let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
+        for url in files where url.pathExtension == "jpg" { try? FileManager.default.removeItem(at: url) }
+        inspectPhoneCache()
+    }
+
 
     override init() {
         super.init()
@@ -100,11 +210,12 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     func connectNewDisplay() {
         guard central.state == .poweredOn else { return }
         lookupWork?.cancel()
-        networkTask?.cancel(); lookupTask?.cancel()
+        networkTask?.cancel()
         lookupID += 1
         let old = peripheral
         peripheral = nil
         artworkCharacteristic = nil
+        resetConfig()
         titleCharacteristic = nil
         artistCharacteristic = nil
         resetTransfer()
@@ -173,6 +284,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         status = "Connection failed: \(error?.localizedDescription ?? "unknown")"
         self.peripheral = nil
         artworkCharacteristic = nil
+        resetConfig()
         titleCharacteristic = nil
         artistCharacteristic = nil
         isConnected = false
@@ -189,6 +301,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         status = "Disconnected. Scanning again..."
         self.peripheral = nil
         artworkCharacteristic = nil
+        resetConfig()
         titleCharacteristic = nil
         artistCharacteristic = nil
         isConnected = false
@@ -199,7 +312,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         displayCacheHit = false
         connectedArtworkReady = false
         lookupWork?.cancel()
-        networkTask?.cancel(); lookupTask?.cancel()
+        networkTask?.cancel()
         lookupID += 1
         if central.state == .poweredOn {
             status = "Reconnecting to ESP32..."
@@ -215,7 +328,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             status = "Bridge service not found"
             return
         }
-        peripheral.discoverCharacteristics([BridgeUUID.title, BridgeUUID.artist, BridgeUUID.artwork, BridgeUUID.cache, BridgeUUID.ack], for: service)
+        peripheral.discoverCharacteristics([BridgeUUID.title, BridgeUUID.artist, BridgeUUID.artwork, BridgeUUID.cache, BridgeUUID.ack, BridgeUUID.config], for: service)
     }
 
     func peripheral(_ peripheral: CBPeripheral,
@@ -240,6 +353,11 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 peripheral.setNotifyValue(true, for: characteristic)
                 peripheral.readValue(for: characteristic)
             }
+            if characteristic.uuid == BridgeUUID.config {
+                configCharacteristic = characteristic
+                peripheral.setNotifyValue(true, for: characteristic)
+                peripheral.readValue(for: characteristic)
+            }
             if characteristic.uuid == BridgeUUID.ack {
                 ackCharacteristic = characteristic
                 peripheral.setNotifyValue(true, for: characteristic)
@@ -253,6 +371,17 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     func peripheral(_ peripheral: CBPeripheral,
                     didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard self.peripheral?.identifier == peripheral.identifier, error == nil, let bytes = characteristic.value else { return }
+        if characteristic.uuid == BridgeUUID.config {
+            guard let settings = DisplayConfig(bytes) else { return }
+            configAvailable = true
+            if let wanted = configRequested {
+                if settings == wanted {
+                    configTimeout?.cancel(); configRequested = nil; configStatus = "Settings confirmed by display"
+                } else { return }
+            } else { configStatus = "Settings synchronized" }
+            displayConfig = settings
+            return
+        }
         if characteristic.uuid == BridgeUUID.cache {
             guard bytes.count == 9 else { return }
             displayCacheKey = readLE(bytes, offset: 1, count: 8)
@@ -260,7 +389,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             cacheStatus = displayCacheHit ? "Display cache HIT" : "Display cache MISS"
             if displayCacheHit && displayCacheKey != 0 && displayCacheKey == trackKey() {
                 lookupWork?.cancel()
-                networkTask?.cancel(); lookupTask?.cancel()
+                networkTask?.cancel()
                 lookupID += 1
                 pendingJPEG = nil
                 status = "Artwork already on display"
@@ -298,6 +427,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             lastBLEUpdate = "Notification setup failed: \(error.localizedDescription)"
             return
         }
+        if characteristic.uuid == BridgeUUID.config { if characteristic.isNotifying { peripheral.readValue(for: characteristic) }; return }
         if characteristic.uuid == BridgeUUID.ack { if characteristic.isNotifying { scheduleLookup() }; return }
         if characteristic.uuid == BridgeUUID.cache { if characteristic.isNotifying { peripheral.readValue(for: characteristic) }; return }
         if characteristic.isNotifying {
@@ -310,7 +440,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     private func scheduleLookup() {
         lookupWork?.cancel()
         lookupID += 1
-        networkTask?.cancel(); lookupTask?.cancel()
+        networkTask?.cancel()
         pendingJPEG = nil
         guard connectedArtworkReady, !title.isEmpty, !artist.isEmpty else { return }
         let work = DispatchWorkItem { [weak self] in self?.findCover() }
@@ -325,7 +455,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             return
         }
         lookupID += 1
-        networkTask?.cancel(); lookupTask?.cancel()
+        networkTask?.cancel()
         pendingJPEG = nil
         let id = lookupID
         cover = nil
@@ -345,99 +475,99 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             sendJPEG(data)
             return
         }
-        lookupStarted = Date()
-        status = "Searching US and Vietnam catalogs..."
-        queryArtwork(id: id)
+        status = "Searching for album artwork..."
+        queryArtwork(country: "US", id: id)
     }
 
-    private struct CatalogMatch: Sendable {
-        let title: String
-        let artist: String
-        let artwork: String
-        let albumKey: String?
-        let score: Int
-    }
-
-    private static func normalized(_ value: String) -> String {
-        value.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func search(country: String, title: String, artist: String) async -> CatalogMatch? {
-        var components = URLComponents(string: "https://itunes.apple.com/search")!
-        components.queryItems = [
-            URLQueryItem(name: "term", value: title + " " + artist),
-            URLQueryItem(name: "media", value: "music"), URLQueryItem(name: "entity", value: "song"),
-            URLQueryItem(name: "limit", value: "15"), URLQueryItem(name: "country", value: country)
+    private func queryArtwork(country: String, id: Int) {
+        var url = URLComponents(string: "https://itunes.apple.com/search")!
+        url.queryItems = [
+            URLQueryItem(name: "term", value: "\(title) \(artist)"),
+            URLQueryItem(name: "media", value: "music"),
+            URLQueryItem(name: "entity", value: "song"),
+            URLQueryItem(name: "limit", value: "15"),
+            URLQueryItem(name: "country", value: country)
         ]
-        guard let endpoint = components.url else { return nil }
-        var request = URLRequest(url: endpoint)
-        request.timeoutInterval = 12
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              !Task.isCancelled, let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let results = object["results"] as? [[String: Any]] else { return nil }
-        let nt = normalized(title), na = normalized(artist)
-        guard !nt.isEmpty, !na.isEmpty else { return nil }
-        var best: CatalogMatch?
-        for result in results {
-            let rawTitle = result["trackName"] as? String ?? ""
-            let rawArtist = result["artistName"] as? String ?? ""
-            let t = normalized(rawTitle), a = normalized(rawArtist)
-            guard !t.isEmpty, !a.isEmpty, let raw = result["artworkUrl100"] as? String else { continue }
-            let address = raw.replacingOccurrences(of: "100x100bb", with: "300x300bb")
-            guard let url = URL(string: address), url.scheme == "https",
-                  let host = url.host?.lowercased(), host == "mzstatic.com" || host.hasSuffix(".mzstatic.com") else { continue }
-            let exact = t == nt && a == na
-            let plausible = (t.contains(nt) || nt.contains(t)) && (a.contains(na) || na.contains(a))
-            guard exact || plausible else { continue }
-            // Only reuse a verified collection/image combination; avoid guessing by album name.
-            let albumKey = (result["collectionId"] as? NSNumber).flatMap { id -> String? in
-                exact ? "album-v101:\(id.stringValue):\(address)" : nil
+        guard let endpoint = url.url else { return }
+        networkTask = URLSession.shared.dataTask(with: endpoint) { [weak self] data, response, error in
+            guard let self = self else { return }
+            guard let data = data,
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let results = object["results"] as? [[String: Any]] else {
+                DispatchQueue.main.async {
+                    if id == self.lookupID { self.status = "Artwork search failed. Check cellular internet." }
+                }
+                return
             }
-            let match = CatalogMatch(title: rawTitle, artist: rawArtist, artwork: address, albumKey: albumKey, score: exact ? 2 : 1)
-            if best == nil || match.score > best!.score { best = match }
-            if exact { break }
+            DispatchQueue.main.async {
+                guard id == self.lookupID else { return }
+                let normalizedTitle = self.clean(self.title)
+                let normalizedArtist = self.clean(self.artist)
+                // Reject weak matches rather than showing an unrelated image.
+                let best = results.first { result in
+                    let t = self.clean(result["trackName"] as? String ?? "")
+                    let a = self.clean(result["artistName"] as? String ?? "")
+                    return (t == normalizedTitle || t.contains(normalizedTitle) || normalizedTitle.contains(t)) &&
+                           (a.contains(normalizedArtist) || normalizedArtist.contains(a)) &&
+                           !t.isEmpty && !a.isEmpty
+                }
+                if let best = best,
+                   let address = best["artworkUrl100"] as? String,
+                   let imageURL = URL(string: address.replacingOccurrences(of: "100x100bb", with: "300x300bb")) {
+                    self.matchedSong = "\(best["trackName"] as? String ?? "") — \(best["artistName"] as? String ?? "")"
+                    self.downloadCover(imageURL, id: id)
+                } else if country == "US" {
+                    self.queryArtwork(country: "VN", id: id)
+                } else {
+                    if self.alternativeArt { self.queryMusicBrainz(id: id) }
+                    else { self.status = "No confident match found (US/VN catalogs)" }
+                }
+            }
         }
-        return best
+        networkTask?.resume()
     }
 
-    private func queryArtwork(id: Int) {
-        let t = title, a = artist
-        lookupTask = Task { @MainActor [weak self] in
-            guard let self = self else { return }
-            let winner = await withTaskGroup(of: CatalogMatch?.self, returning: CatalogMatch?.self) { group in
-                for country in ["US", "VN"] {
-                    group.addTask { await Self.search(country: country, title: t, artist: a) }
-                }
-                var best: CatalogMatch?
-                for await candidate in group {
-                    guard let match = candidate else { continue }
-                    if match.score == 2 { group.cancelAll(); return match }
-                    if best == nil || match.score > best!.score { best = match }
-                }
-                return best
-            }
-            guard !Task.isCancelled, id == self.lookupID else { return }
-            guard let best = winner, let url = URL(string: best.artwork) else {
-                self.status = "No confident match found (US/VN catalogs)"
-                return
-            }
-            self.matchedSong = best.title + " — " + best.artist
-            let lookupMs = Int(Date().timeIntervalSince(self.lookupStarted) * 1000)
-            self.performance = "Catalog: \(lookupMs) ms · Album reuse: \(self.albumHits)"
-            if let album = best.albumKey, let data = self.readCache(album),
-               let image = UIImage(data: data), image.size.width == 300, image.size.height == 300 {
-                self.albumHits += 1
-                self.performance = "Catalog: \(lookupMs) ms · Album reuse: \(self.albumHits)"
-                self.cover = image
-                self.writeCache(data, key: self.cacheKey)
-                self.status = "Verified album artwork reused"
-                self.sendJPEG(data)
-                return
-            }
-            self.downloadCover(url, id: id, albumKey: best.albumKey)
+    private func queryMusicBrainz(id: Int) {
+        guard Date().timeIntervalSince(lastMusicBrainz) >= 1 else {
+            status = "Alternate lookup rate limited. Retry shortly."
+            return
         }
+        lastMusicBrainz = Date()
+        let seedTitle = title, seedArtist = artist
+        func quoted(_ value: String) -> String {
+            "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        }
+        var components = URLComponents(string: "https://musicbrainz.org/ws/2/recording")!
+        components.queryItems = [URLQueryItem(name: "query", value: "recording:" + quoted(seedTitle) + " AND artist:" + quoted(seedArtist)), URLQueryItem(name: "fmt", value: "json"), URLQueryItem(name: "limit", value: "10")]
+        guard let url = components.url else { return }
+        var request = URLRequest(url: url); request.timeoutInterval = 12
+        request.setValue("S3MusicDisplay/10.2 (https://github.com/longtru0ng/youtube-artwork-display)", forHTTPHeaderField: "User-Agent")
+        status = "Checking MusicBrainz…"
+        networkTask = URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+            DispatchQueue.main.async {
+                guard let self = self, id == self.lookupID else { return }
+                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                      let data = data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let recordings = json["recordings"] as? [[String: Any]] else { self.status = "Alternate search unavailable"; return }
+                for recording in recordings {
+                    guard self.clean(recording["title"] as? String ?? "") == self.clean(seedTitle),
+                          let credits = recording["artist-credit"] as? [[String: Any]] else { continue }
+                    let names = credits.map { ($0["name"] as? String ?? "") + ($0["joinphrase"] as? String ?? "") }.joined()
+                    guard self.clean(names) == self.clean(seedArtist),
+                          let releases = recording["releases"] as? [[String: Any]] else { continue }
+                    // Avoid guessing when the exact recording has multiple different releases.
+                    let official = releases.filter { ($0["status"] as? String ?? "").lowercased() == "official" }
+                    let unique = Set(official.compactMap { $0["id"] as? String })
+                    guard unique.count == 1, let release = unique.first, UUID(uuidString: release) != nil,
+                          let imageURL = URL(string: "https://coverartarchive.org/release/" + release + "/front-500") else { continue }
+                    self.matchedSong = seedTitle + " — " + seedArtist + " (MusicBrainz)"
+                    self.downloadCover(imageURL, id: id)
+                    return
+                }
+                self.status = "No unambiguous alternate cover found"
+            }
+        }
+        networkTask?.resume()
     }
 
     private func clean(_ s: String) -> String {
@@ -445,8 +575,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
          .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func downloadCover(_ url: URL, id: Int, albumKey: String?) {
-        let downloadStarted = Date()
+    private func downloadCover(_ url: URL, id: Int) {
         status = "Downloading matched cover on iPhone..."
         networkTask = URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
             guard let self = self, let data = data, let original = UIImage(data: data) else {
@@ -468,8 +597,6 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 guard id == self.lookupID else { return }
                 self.cover = small
                 self.writeCache(jpeg, key: self.cacheKey)
-                if let albumKey = albumKey { self.writeCache(jpeg, key: albumKey) }
-                self.performance += " · Image: \(Int(Date().timeIntervalSince(downloadStarted)*1000)) ms · \(jpeg.count/1024) KiB"
                 self.sendJPEG(jpeg)
             }
         }
@@ -506,32 +633,19 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     }
 
     private func fitJPEG(_ image: UIImage) -> Data? {
-        // Keep 300x300. Choose the highest tested quality within the transfer budget.
-        let target = 22000, hardLimit = 30000
-        guard let initial = image.jpegData(compressionQuality: 0.82) else { return nil }
-        if initial.count <= target { return initial }
-        var best: Data?
-        var fallback: Data? = initial.count <= hardLimit ? initial : nil
-        var lo: CGFloat = 0.05, hi: CGFloat = 0.82
-        if let low = image.jpegData(compressionQuality: lo) {
-            if low.count <= target { best = low }
-            else if low.count <= hardLimit && fallback == nil { fallback = low }
-        }
-        for _ in 0..<4 {
-            let q = (lo + hi) / 2
-            guard let data = image.jpegData(compressionQuality: q) else { break }
-            if data.count <= target { best = data; lo = q }
-            else {
-                hi = q
-                if data.count <= hardLimit && fallback == nil { fallback = data }
+        var fallback: Data?
+        for quality: CGFloat in [0.82, 0.70, 0.58, 0.46, 0.34, 0.22, 0.12, 0.05] {
+            if let data = image.jpegData(compressionQuality: quality), data.count <= 30000 {
+                if fallback == nil { fallback = data }
+                if data.count <= 22000 { return data }
             }
         }
-        return best ?? fallback
+        return fallback
     }
 
     func sendTestArtwork() {
         lookupWork?.cancel()
-        networkTask?.cancel(); lookupTask?.cancel()
+        networkTask?.cancel()
         lookupID += 1
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
@@ -575,12 +689,10 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     }
 
     private func crc32(_ data: Data) -> UInt32 {
-        let table: [UInt32] = [0x00000000,0x1db71064,0x3b6e20c8,0x26d930ac,0x76dc4190,0x6b6b51f4,0x4db26158,0x5005713c,0xedb88320,0xf00f9344,0xd6d6a3e8,0xcb61b38c,0x9b64c2b0,0x86d3d2d4,0xa00ae278,0xbdbdf21c]
         var crc: UInt32 = 0xffffffff
         for byte in data {
             crc ^= UInt32(byte)
-            crc = (crc >> 4) ^ table[Int(crc & 15)]
-            crc = (crc >> 4) ^ table[Int(crc & 15)]
+            for _ in 0..<8 { crc = (crc >> 1) ^ ((crc & 1) != 0 ? 0xedb88320 : 0) }
         }
         return ~crc
     }
@@ -725,8 +837,12 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     func peripheral(_ peripheral: CBPeripheral,
                     didWriteValueFor characteristic: CBCharacteristic,
                     error: Error?) {
-        guard self.peripheral?.identifier == peripheral.identifier,
-              characteristic.uuid == BridgeUUID.artwork, !packetQueue.isEmpty else { return }
+        guard self.peripheral?.identifier == peripheral.identifier else { return }
+        if characteristic.uuid == BridgeUUID.config {
+            if let error = error { configTimeout?.cancel(); configRequested = nil; configStatus = "Settings failed: \(error.localizedDescription)" }
+            return
+        }
+        guard characteristic.uuid == BridgeUUID.artwork, !packetQueue.isEmpty else { return }
         if let error = error {
             finishTransfer("BLE send error: \(error.localizedDescription)")
             return
@@ -739,11 +855,47 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
 struct ContentView: View {
     @StateObject private var bridge = ArtworkBridge()
+    @State private var pickedImage: PhotosPickerItem?
+    @State private var artworkKey: UInt64 = 0
+    @State private var showSettings = false
+    @State private var confirmClear = false
+
+    private var remoteSettings: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(bridge.configStatus).font(.caption)
+            Picker("Mode", selection: $bridge.displayConfig.mode) {
+                Text("Vinyl").tag(0); Text("Album").tag(1)
+            }.pickerStyle(.segmented)
+            Text("Brightness: \(bridge.displayConfig.brightness)%")
+            Slider(value: Binding(get: { Double(bridge.displayConfig.brightness) }, set: { bridge.displayConfig.brightness = Int($0) }), in: 10...100, step: 5)
+            Picker("RPM", selection: $bridge.displayConfig.rpm) {
+                Text("6").tag(0); Text("12").tag(1); Text("20").tag(2); Text("33⅓").tag(3)
+            }.pickerStyle(.segmented)
+            Picker("Finish", selection: $bridge.displayConfig.finish) {
+                ForEach(Array(["Classic black", "Champagne", "Silver", "Smoked", "Album color", "Ice blue", "Marbled silver"].enumerated()), id: \.offset) { item in Text(item.element).tag(item.offset) }
+            }
+            Picker("Palette", selection: $bridge.displayConfig.palette) {
+                ForEach(Array(["Automatic", "Champagne", "Silver", "Navy", "Rose"].enumerated()), id: \.offset) { item in Text(item.element).tag(item.offset) }
+            }
+            Toggle("Crossfade", isOn: $bridge.displayConfig.crossfade)
+            Toggle("Still display", isOn: $bridge.displayConfig.still)
+            Toggle("Vinyl ambient lighting", isOn: $bridge.displayConfig.ambient)
+            Toggle("Wavy progress", isOn: $bridge.displayConfig.wave)
+            Toggle("Edge lighting", isOn: $bridge.displayConfig.edge)
+            Toggle("Immersive mode", isOn: $bridge.displayConfig.immersive)
+            Toggle("Adaptive frame interval", isOn: $bridge.displayConfig.adaptive)
+            Stepper("Sleep after pause: " + (bridge.displayConfig.sleep == 0 ? "Off" : "\(bridge.displayConfig.sleep) min"), value: $bridge.displayConfig.sleep, in: 0...60, step: 5)
+            HStack {
+                Button("Refresh") { bridge.refreshConfig() }.buttonStyle(.bordered)
+                Button("Apply settings") { bridge.applyConfig() }.buttonStyle(.borderedProminent)
+            }
+        }.disabled(!bridge.configAvailable)
+    }
 
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                Text("S3 Music Display v10.1")
+                Text("S3 Music Display v10.2")
                     .font(.largeTitle.bold())
                 Text(bridge.status)
                     .font(.subheadline)
@@ -762,7 +914,6 @@ struct ContentView: View {
                         .frame(width: 220, height: 220)
                         .overlay(Image(systemName: "music.note").font(.system(size: 48)))
                 }
-                Text(bridge.performance).font(.caption).foregroundStyle(.secondary)
                 Text(bridge.cacheStatus)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -785,6 +936,30 @@ struct ContentView: View {
                 Button("Send Test Artwork") { bridge.sendTestArtwork() }
                     .buttonStyle(.bordered)
                     .disabled(!bridge.isConnected)
+                PhotosPicker(selection: $pickedImage, matching: .images) {
+                    Label("Replace current cover", systemImage: "photo")
+                }
+                .simultaneousGesture(TapGesture().onEnded { artworkKey = bridge.currentTrackIdentity() })
+                .disabled(!bridge.isConnected || bridge.title.isEmpty || bridge.artist.isEmpty)
+                .onChange(of: pickedImage) { item in
+                    let key = artworkKey
+                    Task {
+                        if let item = item, let data = try? await item.loadTransferable(type: Data.self) {
+                            await MainActor.run { bridge.replaceArtwork(data, expectedKey: key) }
+                        }
+                    }
+                }
+                Toggle("Try MusicBrainz if iTunes has no match", isOn: $bridge.alternativeArt)
+                DisclosureGroup("Remote display settings", isExpanded: $showSettings) { remoteSettings }
+                DisclosureGroup("iPhone artwork cache") {
+                    Text(bridge.cacheInfo).font(.caption)
+                    Button("Inspect cache") { bridge.inspectPhoneCache() }
+                    Button("Clear iPhone cache", role: .destructive) { confirmClear = true }
+                    Text("SD artwork is not deleted.").font(.caption)
+                }
+                .confirmationDialog("Delete downloaded iPhone artwork?", isPresented: $confirmClear, titleVisibility: .visible) {
+                    Button("Clear iPhone cache", role: .destructive) { bridge.clearPhoneCache() }
+                }
                 Text("This app looks up matching artwork using your iPhone's internet connection. The ESP32 uses Bluetooth only.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
