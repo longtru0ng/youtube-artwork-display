@@ -69,11 +69,16 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
     @Published var playlistName = "No playlist imported"
     @Published var playlistCount = 0
-    @Published var prefetchStatus = "Import a playlist JSON to get started"
+    @Published var prefetchStatus = "Radio prediction ready — play any song"
+    @Published var radioMode = true { didSet { invalidatePrefetch(); schedulePrefetch() } }
+    @Published var radioCandidates = 0
+    private var radioKey: UInt64 = 0
+    private var radioTracks: [PlaylistTrack] = []
+    private var radioAttempted = false
     @Published var prefetchEnabled = true {
         didSet { invalidatePrefetch(); schedulePrefetch() }
     }
-    @Published var lookAhead = 5 {
+    @Published var lookAhead = 15 {
         didSet { invalidatePrefetch(); schedulePrefetch() }
     }
     @Published var prefetchSavedCount = 0
@@ -158,6 +163,8 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
     func retryPrefetch() {
         invalidatePrefetch()
+        radioAttempted = false
+        radioTracks = []
         prefetchSent.removeAll()
         prefetchFailed.removeAll()
         prefetchSavedCount = 0
@@ -179,7 +186,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
     private func schedulePrefetch() {
         prefetchWork?.cancel()
-        guard prefetchEnabled, playlist != nil else { return }
+        guard prefetchEnabled, radioMode || playlist != nil else { return }
         guard isConnected, prefetchSupported, ackCharacteristic?.isNotifying == true else {
             prefetchStatus = "Requires v11 display firmware and mounted microSD"
             return
@@ -198,28 +205,55 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     private func startPrefetch() {
         guard prefetchEnabled, prefetchSupported, isConnected, foregroundSettled,
               ackCharacteristic?.isNotifying == true, packetQueue.isEmpty,
-              pendingJPEG == nil, prefetchTask == nil, let manifest = playlist else { return }
+              pendingJPEG == nil, prefetchTask == nil else { return }
         let current = trackKey()
         guard current != 0 else { return }
-        let exact = manifest.tracks.firstIndex { trackKey(title: $0.title, artist: $0.artist) == current }
-        let equivalent = manifest.tracks.indices.filter {
-            clean(manifest.tracks[$0].title) == clean(title) && clean(manifest.tracks[$0].artist) == clean(artist)
+        if radioKey != current {
+            radioKey = current
+            radioTracks = []
+            radioAttempted = false
+            radioCandidates = 0
         }
-        guard let index = exact ?? (equivalent.count == 1 ? equivalent.first : nil) else {
-            prefetchStatus = "Current track not matched in imported playlist"
-            return
+        var following: [PlaylistTrack] = []
+        if !radioMode, let manifest = playlist {
+            let exact = manifest.tracks.firstIndex { trackKey(title: $0.title, artist: $0.artist) == current }
+            let equivalent = manifest.tracks.indices.filter {
+                clean(manifest.tracks[$0].title) == clean(title) && clean(manifest.tracks[$0].artist) == clean(artist)
+            }
+            guard let index = exact ?? (equivalent.count == 1 ? equivalent.first : nil) else {
+                prefetchStatus = "Current track not matched in imported playlist"
+                return
+            }
+            let end = min(manifest.tracks.count, index + 1 + max(1, min(25, lookAhead)))
+            following = Array(manifest.tracks[(index + 1)..<end])
+        } else if radioMode {
+            if !radioAttempted {
+                let epoch = prefetchEpoch
+                let seedTitle = title, seedArtist = artist
+                prefetchStatus = "Finding related radio tracks…"
+                prefetchTask = Task { @MainActor [weak self] in
+                    guard let self = self else { return }
+                    let candidates = await self.predictRadio(title: seedTitle, artist: seedArtist)
+                    guard !Task.isCancelled, self.prefetchEpoch == epoch else { return }
+                    self.prefetchTask = nil
+                    self.radioAttempted = true
+                    self.radioTracks = candidates
+                    self.radioCandidates = candidates.count
+                    self.prefetchStatus = candidates.isEmpty ? "Radio unavailable — current artwork still works" : "Found \(candidates.count) predicted tracks"
+                    self.schedulePrefetch()
+                }
+                return
+            }
+            following = Array(radioTracks.prefix(max(1, min(25, lookAhead))))
         }
-        let end = min(manifest.tracks.count, index + 1 + max(1, min(10, lookAhead)))
-        let following = manifest.tracks[(index + 1)..<end].filter {
-            trackKey(title: $0.title, artist: $0.artist) != current
-        }
+        following = following.filter { trackKey(title: $0.title, artist: $0.artist) != current }
         guard let next = following.first(where: {
             let k = trackKey(title: $0.title, artist: $0.artist)
             return k != 0 && !prefetchSent.contains(k) && !prefetchFailed.contains(k)
         }) else {
             let hits = Set(following.map { trackKey(title: $0.title, artist: $0.artist) }).intersection(prefetchSent).count
             let misses = Set(following.map { trackKey(title: $0.title, artist: $0.artist) }).intersection(prefetchFailed).count
-            prefetchStatus = following.isEmpty ? "End of playlist" : "\(hits) upcoming covers saved" + (misses > 0 ? " · \(misses) unavailable" : "")
+            prefetchStatus = following.isEmpty ? (radioMode ? "No radio candidates available" : "End of playlist") : "\(hits) candidate covers saved" + (misses > 0 ? " · \(misses) unavailable" : "")
             return
         }
         let key = trackKey(title: next.title, artist: next.artist)
@@ -243,6 +277,110 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             self.retried = false
             self.beginTransfer(data, key: key, reliable: false, prefetch: true)
         }
+    }
+
+    // Unofficial public YouTube Music web catalog. No account tokens or cookies.
+    // Generates a separate radio queue, not the iPhone's live queue.
+    @MainActor private func radioRequest(_ endpoint: String, fields: [String: Any]) async -> [String: Any]? {
+        guard !Task.isCancelled, ["search","next"].contains(endpoint),
+              let url = URL(string: "https://music.youtube.com/youtubei/v1/\(endpoint)?prettyPrint=false") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 15
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("https://music.youtube.com", forHTTPHeaderField: "Origin")
+        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        var body = fields
+        let date = DateFormatter()
+        date.locale = Locale(identifier: "en_US_POSIX")
+        date.timeZone = TimeZone(secondsFromGMT: 0)
+        date.dateFormat = "yyyyMMdd"
+        body["context"] = ["client": ["clientName": "WEB_REMIX", "clientVersion": "1.\(date.string(from: Date())).01.00", "hl": "en", "gl": "US"]]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+        guard let (data,response) = try? await session.data(for: request),
+              !Task.isCancelled, let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode), data.count < 5_000_000,
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String:Any] else { return nil }
+        return object
+    }
+
+    private func radioNodes(_ object: Any, named key: String, depth: Int = 0) -> [[String: Any]] {
+        guard depth < 48 else { return [] }
+        if let dict = object as? [String:Any] {
+            var result: [[String:Any]] = []
+            if let match = dict[key] as? [String:Any] { result.append(match) }
+            for k in dict.keys.sorted() where k != key {
+                if let value = dict[k] { result.append(contentsOf: radioNodes(value,named:key,depth:depth+1)) }
+            }
+            return result
+        }
+        if let array = object as? [Any] { return array.flatMap { radioNodes($0,named:key,depth:depth+1) } }
+        return []
+    }
+
+    private func radioRuns(_ value: Any?) -> [[String:Any]] {
+        (value as? [String:Any])?["runs"] as? [[String:Any]] ?? []
+    }
+    private func radioText(_ value: Any?) -> String {
+        radioRuns(value).compactMap { $0["text"] as? String }.joined()
+    }
+    private func radioArtists(_ runs: [[String:Any]]) -> String {
+        let names = runs.compactMap { run -> String? in
+            guard let nav = run["navigationEndpoint"] as? [String:Any],
+                  let browse = nav["browseEndpoint"] as? [String:Any],
+                  let id = browse["browseId"] as? String,
+                  id.hasPrefix("UC"), let name = run["text"] as? String else { return nil }
+            return name
+        }
+        if !names.isEmpty { return names.joined(separator: ", ") }
+        let pieces = runs.compactMap { $0["text"] as? String }
+        return (pieces.first ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
+    }
+    private func radioImage(_ node: [String:Any]) -> String? {
+        let thumbs = radioNodes(node["thumbnail"] ?? node, named:"musicThumbnailRenderer").flatMap {
+            (($0["thumbnail"] as? [String:Any])?["thumbnails"] as? [[String:Any]]) ?? []
+        }
+        let direct = (node["thumbnail"] as? [String:Any])?["thumbnails"] as? [[String:Any]] ?? []
+        return (thumbs + direct).sorted { ($0["width"] as? Int ?? 0) > ($1["width"] as? Int ?? 0) }
+            .compactMap { ($0["url"] as? String).flatMap { trustedArtworkURL($0)?.absoluteString } }.first
+    }
+
+    @MainActor private func predictRadio(title: String, artist: String) async -> [PlaylistTrack] {
+        guard let search = await radioRequest("search", fields:["query":title + " " + artist, "params":"EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"]) else { return [] }
+        var seed: String?
+        for node in radioNodes(search,named:"musicResponsiveListItemRenderer") {
+            let cols = node["flexColumns"] as? [[String:Any]] ?? []
+            guard cols.count >= 2,
+                  let first = cols[0]["musicResponsiveListItemFlexColumnRenderer"] as? [String:Any],
+                  let second = cols[1]["musicResponsiveListItemFlexColumnRenderer"] as? [String:Any] else { continue }
+            let t = radioText(first["text"])
+            let a = radioArtists(radioRuns(second["text"]))
+            guard clean(t) == clean(title), clean(a) == clean(artist) else { continue }
+            let item = node["playlistItemData"] as? [String:Any]
+            let nav = radioNodes(first,named:"watchEndpoint").first
+            if let id = (item?["videoId"] as? String) ?? (nav?["videoId"] as? String),
+               id.count == 11, id.range(of:"^[A-Za-z0-9_-]{11}$",options:.regularExpression) != nil {
+                seed = id
+                break
+            }
+        }
+        guard let id = seed, !Task.isCancelled,
+              let queue = await radioRequest("next", fields:["videoId":id,"playlistId":"RDAMVM"+id,"isAudioOnly":true,"enablePersistentPlaylistPanel":true,"tunerSettingValue":"AUTOMIX_SETTING_NORMAL","watchEndpointMusicSupportedConfigs":["watchEndpointMusicConfig":["musicVideoType":"MUSIC_VIDEO_TYPE_ATV"]]]) else { return [] }
+        var result: [PlaylistTrack] = []
+        var seen = Set<UInt64>()
+        for node in radioNodes(queue,named:"playlistPanelVideoRenderer") {
+            guard let candidateID = node["videoId"] as? String, candidateID != id else { continue }
+            let t = radioText(node["title"]).trimmingCharacters(in:.whitespacesAndNewlines)
+            let a = radioArtists(radioRuns(node["longBylineText"] ?? node["shortBylineText"])).trimmingCharacters(in:.whitespacesAndNewlines)
+            guard !t.isEmpty,!a.isEmpty,t.utf8.count <= 200,a.utf8.count <= 200 else { continue }
+            let k = trackKey(title:t,artist:a)
+            guard k != trackKey(title:title,artist:artist), seen.insert(k).inserted else { continue }
+            result.append(PlaylistTrack(title:t,artist:a,artworkURL:radioImage(node)))
+            if result.count >= 25 { break }
+        }
+        return result
     }
 
     private func trustedArtworkURL(_ value: String) -> URL? {
@@ -991,7 +1129,7 @@ struct ContentView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                Text("S3 Music Display v11")
+                Text("S3 Music Display v11.1")
                     .font(.largeTitle.bold())
                 Text(bridge.status)
                     .font(.subheadline)
@@ -1033,8 +1171,10 @@ struct ContentView: View {
                     .buttonStyle(.bordered)
                     .disabled(!bridge.isConnected)
                 VStack(alignment: .leading, spacing: 12) {
-                    Label("Playlist preloading", systemImage: "square.stack")
+                    Label("Smart artwork preloading", systemImage: "square.stack")
                         .font(.headline)
+                    Toggle("Automatic radio prediction", isOn: $bridge.radioMode)
+                    if bridge.radioMode { Text("\(bridge.radioCandidates) predicted tracks · no playlist needed").font(.caption) }
                     Text(bridge.playlistName).font(.subheadline)
                     if bridge.playlistCount > 0 {
                         Text("\(bridge.playlistCount) tracks · \(bridge.prefetchSavedCount) saved this session")
@@ -1044,7 +1184,7 @@ struct ContentView: View {
                         .buttonStyle(.borderedProminent)
                     Toggle("Auto-preload upcoming artwork", isOn: $bridge.prefetchEnabled)
                     Picker("Look ahead", selection: $bridge.lookAhead) {
-                        Text("3").tag(3); Text("5").tag(5); Text("10").tag(10)
+                        Text("5").tag(5); Text("10").tag(10); Text("15").tag(15); Text("25").tag(25)
                     }.pickerStyle(.segmented)
                     Text(bridge.prefetchStatus).font(.caption)
                     HStack {
@@ -1052,7 +1192,7 @@ struct ContentView: View {
                         Spacer()
                         Button("Remove playlist", role: .destructive) { bridge.clearPlaylist() }
                     }.font(.caption)
-                    Text("Play the imported playlist in order. The display cannot read YouTube Music's actual upcoming queue or shuffle order. Keep the app available for BLE and downloads.")
+                    Text("Radio predicts related songs using the public catalog, not your actual autoplay queue. Disable radio prediction to use an imported playlist. Keep the app available for BLE and downloads.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 .padding(16)
