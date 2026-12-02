@@ -37,6 +37,8 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     private var artistCharacteristic: CBCharacteristic?
     private var pendingJPEG: Data?
     private var pendingPreview: Data?
+    private var pendingFallbackKey: UInt64?
+    private var fallbackActive = false
     private var pendingKey: UInt64 = 0
     private var cacheCharacteristic: CBCharacteristic?
     private var ackCharacteristic: CBCharacteristic?
@@ -77,6 +79,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         lookupWork?.cancel(); networkTask?.cancel(); lookupTask?.cancel(); lookupID += 1
         pendingJPEG = nil
         pendingPreview = nil
+        pendingFallbackKey = nil
         let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.opaque = true
         let size = CGSize(width: 300, height: 300)
         let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
@@ -318,6 +321,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 lookupID += 1
                 pendingJPEG = nil
                 pendingPreview = nil
+                pendingFallbackKey = nil
                 status = "Artwork already on display"
             }
             return
@@ -368,6 +372,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         networkTask?.cancel(); lookupTask?.cancel()
         pendingJPEG = nil
         pendingPreview = nil
+        pendingFallbackKey = nil
         guard connectedArtworkReady, !title.isEmpty, !artist.isEmpty else { return }
         let work = DispatchWorkItem { [weak self] in self?.findCover() }
         lookupWork = work
@@ -384,6 +389,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         networkTask?.cancel(); lookupTask?.cancel()
         pendingJPEG = nil
         pendingPreview = nil
+        pendingFallbackKey = nil
         let id = lookupID
         cover = nil
         matchedSong = ""
@@ -484,7 +490,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             guard !Task.isCancelled, id == self.lookupID else { return }
             guard let best = winner else {
                 if self.alternativeArt { self.queryMusicBrainz(id: id) }
-                else { self.status = "No confident match found (US/VN catalogs)" }
+                else { self.requestFallback(id: id, reason: "No matching album artwork") }
                 return
             }
             if best.score == 2 {
@@ -515,7 +521,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
     private func queryMusicBrainz(id: Int) {
         guard Date().timeIntervalSince(lastMusicBrainz) >= 1 else {
-            status = "Alternate lookup rate limited. Retry shortly."
+            requestFallback(id: id, reason: "Alternate lookup unavailable")
             return
         }
         lastMusicBrainz = Date()
@@ -525,7 +531,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         }
         var components = URLComponents(string: "https://musicbrainz.org/ws/2/recording")!
         components.queryItems = [URLQueryItem(name: "query", value: "recording:" + quoted(seedTitle) + " AND artist:" + quoted(seedArtist)), URLQueryItem(name: "fmt", value: "json"), URLQueryItem(name: "limit", value: "10")]
-        guard let url = components.url else { return }
+        guard let url = components.url else { requestFallback(id: id, reason: "Alternate lookup unavailable"); return }
         var request = URLRequest(url: url); request.timeoutInterval = 12
         request.setValue("S3MusicDisplay/10.2 (https://github.com/longtru0ng/youtube-artwork-display)", forHTTPHeaderField: "User-Agent")
         status = "Checking MusicBrainz…"
@@ -534,7 +540,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                 guard let self = self, id == self.lookupID else { return }
                 guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                       let data = data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let recordings = json["recordings"] as? [[String: Any]] else { self.status = "Alternate search unavailable"; return }
+                      let recordings = json["recordings"] as? [[String: Any]] else { self.requestFallback(id: id, reason: "Alternate search unavailable"); return }
                 for recording in recordings {
                     guard self.clean(recording["title"] as? String ?? "") == self.clean(seedTitle),
                           let credits = recording["artist-credit"] as? [[String: Any]] else { continue }
@@ -550,7 +556,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
                     self.downloadCover(imageURL, id: id)
                     return
                 }
-                self.status = "No unambiguous alternate cover found"
+                self.requestFallback(id: id, reason: "No matching alternate cover")
             }
         }
         networkTask?.resume()
@@ -566,7 +572,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         status = "Downloading matched cover on iPhone..."
         networkTask = URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
             guard let self = self, let data = data, let original = UIImage(data: data) else {
-                DispatchQueue.main.async { if id == self?.lookupID { self?.status = "Artwork download failed" } }
+                DispatchQueue.main.async { self?.requestFallback(id: id, reason: "Artwork download failed") }
                 return
             }
             // Match the JC3248 artwork area, in actual pixels (not Retina points).
@@ -577,7 +583,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
             let renderer = UIGraphicsImageRenderer(size: size, format: format)
             let small = renderer.image { _ in original.draw(in: CGRect(origin: .zero, size: size)) }
             guard let jpeg = self.fitJPEG(small) else {
-                DispatchQueue.main.async { if id == self.lookupID { self.status = "JPEG could not fit the display's 30 KB limit" } }
+                DispatchQueue.main.async { self.requestFallback(id: id, reason: "Artwork compression failed") }
                 return
             }
             let preview = self.makePreview(small)
@@ -708,10 +714,12 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         packetIndex = 0
         pendingJPEG = nil
         pendingPreview = nil
+        pendingFallbackKey = nil
         activeJPEG = nil
         ackResult = nil
         fastTransfer = false
         previewActive = false
+        fallbackActive = false
     }
 
     // Always generate a small image for a cover that needs a BLE transfer.
@@ -733,7 +741,55 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         return smallest
     }
 
+    // A keyed no-art notification is sent only when a current lookup has ended.
+    // The fallback photo is already embedded in firmware; no photo is transmitted.
+    private func requestFallback(id: Int, reason: String) {
+        guard id == lookupID else { return }
+        let key = trackKey()
+        guard key != 0, !(displayCacheHit && displayCacheKey == key) else { return }
+        performance = reason
+        guard peripheral != nil, artworkCharacteristic != nil, ackCharacteristic?.isNotifying == true else {
+            status = reason + " — reconnect display to use fallback"
+            return
+        }
+        pendingJPEG = nil
+        pendingPreview = nil
+        if !packetQueue.isEmpty {
+            pendingFallbackKey = key
+            return
+        }
+        sendFallback(key)
+    }
+
+    private func sendFallback(_ key: UInt64) {
+        guard key != 0, key == trackKey(), packetQueue.isEmpty,
+              peripheral != nil, artworkCharacteristic != nil,
+              ackCharacteristic?.isNotifying == true,
+              !(displayCacheHit && displayCacheKey == key) else { return }
+        pendingFallbackKey = nil
+        ackTimeout?.cancel()
+        activeJPEG = nil
+        activeKey = key
+        artworkBytes = 0
+        transferStart = Date()
+        transferToken &+= 1
+        var command = Data([0x16])
+        appendLE(key, count: 8, to: &command)
+        appendLE(UInt64(transferToken), count: 2, to: &command)
+        packetQueue = [command]
+        packetIndex = 0
+        ackResult = nil
+        fastTransfer = true
+        fastNoResponse = false
+        fallbackActive = true
+        previewActive = false
+        retried = true
+        status = "Requesting built-in snowboard artwork"
+        sendNextPacket()
+    }
+
     private func sendCover(_ jpeg: Data, preview: Data?) {
+        pendingFallbackKey = nil
         let key = trackKey()
         guard let preview = preview, key != 0,
               peripheral != nil, artworkCharacteristic != nil,
@@ -758,6 +814,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     }
 
     private func sendJPEG(_ jpeg: Data, key: UInt64? = nil) {
+        pendingFallbackKey = nil
         let k = key ?? trackKey()
         guard peripheral != nil, artworkCharacteristic != nil else {
             status = "Cover found. Connect ESP32 to send it."
@@ -774,6 +831,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         if !packetQueue.isEmpty {
             pendingJPEG = jpeg
             pendingPreview = nil
+            pendingFallbackKey = nil
             pendingKey = k
             return
         }
@@ -785,6 +843,7 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
     private func beginTransfer(_ jpeg: Data, key: UInt64, reliable: Bool) {
         guard let p = peripheral, let ch = artworkCharacteristic else { return }
         ackTimeout?.cancel()
+        fallbackActive = false
         activeJPEG = jpeg
         activeKey = key
         artworkBytes = jpeg.count
@@ -862,6 +921,10 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
 
     private func completeFastTransfer() {
         ackTimeout?.cancel()
+        if fallbackActive {
+            finishTransfer(ackResult == true ? "No artwork available — snowboard photo displayed" : "Fallback not confirmed (track changed or firmware update needed)")
+            return
+        }
         if ackResult == true {
             let elapsed = Date().timeIntervalSince(transferStart)
             if previewActive {
@@ -886,15 +949,21 @@ final class ArtworkBridge: NSObject, ObservableObject, CBCentralManagerDelegate,
         activeJPEG = nil
         fastTransfer = false
         previewActive = false
+        fallbackActive = false
+        let fallback = pendingFallbackKey
+        pendingFallbackKey = nil
         if let next = pendingJPEG {
             let key = pendingKey
             let preview = pendingPreview
             pendingJPEG = nil
             pendingPreview = nil
+            pendingFallbackKey = nil
             if key == 0 || key == trackKey() {
                 if let preview = preview { sendCover(next, preview: preview) }
                 else { sendJPEG(next, key: key) }
             }
+        } else if let fallback = fallback, fallback == trackKey() {
+            sendFallback(fallback)
         }
     }
 
@@ -923,7 +992,7 @@ struct ContentView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                Text("S3 Music Display v10.4.2")
+                Text("S3 Music Display v10.4.3")
                     .font(.largeTitle.bold())
                 Text(bridge.status)
                     .font(.subheadline)
@@ -982,7 +1051,7 @@ struct ContentView: View {
                         }
                     }
                 }
-                Text("96 × 96 preview first · 300 × 300 final cover · automatic on cache misses").font(.caption).foregroundStyle(.secondary)
+                Text("96 × 96 preview first · 300 × 300 final cover · snowboard photo if no artwork is available").font(.caption).foregroundStyle(.secondary)
                 Toggle("Try MusicBrainz if iTunes has no match", isOn: $bridge.alternativeArt)
                 DisclosureGroup("iPhone artwork cache") {
                     Text(bridge.cacheInfo).font(.caption)
