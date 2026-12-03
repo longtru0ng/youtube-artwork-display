@@ -1,0 +1,77 @@
+name: Publish v10.8 firmware and build
+on:
+  push:
+    branches: [main]
+    paths: ['JC3248_v10_8_Public.zip']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: publish-v108
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Verify and unpack approved public archive
+        run: |
+          test -f JC3248_v10_8_Public.zip
+          echo 'b0a43e8b160715c90a29a7b37e4cdcb32d594ea5744653d97742b25ad96bc7ec  JC3248_v10_8_Public.zip' | sha256sum -c -
+          python3 - <<'PY'
+          from pathlib import Path
+          import zipfile
+          root = Path.cwd().resolve()
+          with zipfile.ZipFile("JC3248_v10_8_Public.zip") as z:
+              assert z.testzip() is None
+              assert len(z.infolist()) == 21
+              for info in z.infolist():
+                  p = Path(info.filename)
+                  assert not p.is_absolute() and '..' not in p.parts
+                  assert p.parts[0] == 'firmware' and p.parts[1] in ('JC3248_Music_Display_v10_8', 'SD_CARD', 'tests')
+                  assert not info.is_dir()
+                  target = (root / p).resolve()
+                  assert target.is_relative_to(root / 'firmware')
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  target.write_bytes(z.read(info))
+          PY
+      - name: Run host regression tests
+        working-directory: firmware
+        run: |
+          python3 tests/cjk_pack_test.py
+          python3 tests/turbo_test.py
+          python3 tests/render_test.py
+          g++ -std=c++17 -O2 -IJC3248_Music_Display_v10_8 tests/text_test.cpp -o /tmp/text108
+          /tmp/text108
+          g++ -std=c++17 -O2 -IJC3248_Music_Display_v10_8 tests/touch_test.cpp -o /tmp/touch108
+          /tmp/touch108
+          g++ -std=c++17 -O2 -Itests/stubs -IJC3248_Music_Display_v10_8 tests/cjk_cache_test.cpp -o /tmp/cache108
+          /tmp/cache108 SD_CARD/cjk108.bin
+      - name: Publish verified files
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- firmware/JC3248_Music_Display_v10_8 firmware/SD_CARD/cjk108.bin firmware/tests
+          if git diff --cached --quiet; then
+            echo 'Firmware already published'
+          else
+            git commit -m 'Publish v10.8 Multilingual Instant firmware, raster bank and tests'
+            git push origin HEAD:main
+          fi
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install Arduino toolchain
+        run: |
+          arduino-cli core update-index --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core install esp32:esp32@3.3.0 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli lib update-index
+          arduino-cli lib install 'GFX Library for Arduino@1.6.8' JPEGDEC 'NimBLE-Arduino@2.3.7'
+      - name: Compile firmware (no upload)
+        run: |
+          arduino-cli compile --fqbn esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=huge_app,FlashMode=qio --warnings all --output-dir build firmware/JC3248_Music_Display_v10_8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JC3248-v10.8-build
+          path: build/
