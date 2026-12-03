@@ -1,84 +1,96 @@
 # S3 Music Display — JC3248 Vinyl & Album Player
 
-A Bluetooth-only, ESP32-S3 now-playing display for an iPhone. Apple Media Service (AMS) supplies track metadata, playback state and supported remote commands; the SwiftUI companion app searches for album artwork and transfers JPEG images over a custom BLE GATT service.
+A Bluetooth-only ESP32-S3 music display for iPhone, with Apple Media Service (AMS) metadata, a SwiftUI artwork companion, an animated vinyl player and a layered album display.
 
-## Current versions
+## Current release
 
-- **Arduino: v10 Signature Edition** — JC3248W535C_I_Y, 320 × 480 portrait, AXS15231B QSPI. The v10 release bundle is prepared separately; import its complete sketch folder into `firmware/JC3248_Music_Display_v10/` using the instructions below. The older `esp32_s3_music_artwork/` sketch is the original BLE bridge prototype, not the v10 display firmware.
-- **iPhone: S3 Music Display v6** — compatible with the v10 firmware. [Source](iOS/ContentView.swift) · [Successful unsigned IPA build](https://github.com/longtru0ng/youtube-artwork-display/actions/runs/46738050945).
+- **v10.8 Multilingual Instant firmware** — release package prepared. See [one-file publishing instructions](#publish-v108) below. The public release uses a generic fallback image rather than the owner's private snowboarding photograph.
+- **v10.7 Instant iPhone app** — [Swift source](iOS/ContentView.swift) · [successful unsigned IPA build](https://github.com/longtru0ng/youtube-artwork-display/actions/runs/46828338647). Compatible with v10.8; no new iPhone build is required for multilingual support.
+- **v10 Signature** — [older firmware](firmware/JC3248_Music_Display_v10), retained for rollback. It requires its matching v6 app rather than the v10.7 Turbo app.
+- The root `esp32_s3_music_artwork` sketch is the original prototype, not the current touchscreen firmware.
 
-## V10 features
+## Features
 
-- Realistic animated vinyl with five finishes, selectable RPM, progress-linked tonearm and metallic reflections.
-- Layered Album mode with a sharp foreground cover and static enlarged background. Animated ambient lighting is Vinyl-only.
-- Inter antialiased glyphs, Vietnamese accents, adaptive titles, scrolling and equal-width time digits.
-- Animated wavy playback progress, rounded controls, synchronized artwork fades and a shared bottom Vinyl/Album selector.
-- 300 × 300 artwork, CRC-verified BLE transfers, PSRAM cache and persistent microSD artwork cache at `/vinyl6`.
-- Brightness, record finish, crossfade and display-mode preferences persist across power cycles; Still display disables decorative animation.
-- No cassette, CD, clock or album sleeve mode.
+- Vinyl and Album modes, seven vinyl finishes, configurable RPM, playback-linked tonearm, automatic or fixed accent colors, wavy progress bar, synchronized crossfades, and saved display preferences.
+- Responsive dedicated touch sampling; settings are on the display, not the iPhone.
+- Original Inter fonts for English and Vietnamese. A microSD raster bank adds simplified and traditional Chinese, Japanese kana and kanji, Korean Hangul, CJK punctuation, and supplementary Han characters.
+- Two-stage artwork delivery: a 96 × 96 preview retaining the previous background, followed by the full 300 × 300 cover and background composition.
+- Turbo BLE with mandatory write-without-response data, CRC verification, separate reception/render acknowledgments, two-slot JPEG staging, packet-size auto-tuning (244/495/512 bytes), and a 30,000-byte throughput test. No legacy BLE or predictive preloading.
+- Parallel iTunes US/VN lookup, optional MusicBrainz fallback, verified album reuse, manual artwork replacement, optional compact JPEG profile, and persistent `/vinyl6` artwork cache.
+- Previous cover remains while searching. If no matching cover is available, the built-in fallback is selected.
 
-## Hardware and Arduino setup
+## Hardware
 
-| Setting | Value |
+JC3248W535C_I_Y, ESP32-S3, AXS15231B QSPI LCD, 320 × 480 portrait, microSD, 16 MB flash and 8 MB PSRAM.
+
+| Arduino setting | Value |
 | --- | --- |
 | Board | ESP32S3 Dev Module |
-| ESP32 Arduino core | 3.x |
+| ESP32 Arduino core | 3.x (CI requests 3.3.0; use your proven local version if needed) |
 | Flash | 16 MB |
-| PSRAM | OPI PSRAM (8 MB) |
+| PSRAM | OPI PSRAM |
 | Flash mode | QIO 80 MHz |
 | Partition | Huge APP |
 | USB CDC on boot | Disabled (CH340 UART) |
 | Serial monitor | 115200 baud |
 
-Install **GFX Library for Arduino**, **JPEGDEC**, and **NimBLE-Arduino 2.3.x**. Use a USB-A to USB-C data cable as recommended by the display manual.
+Libraries: **GFX Library for Arduino 1.6.8**, **NimBLE-Arduino 2.3.7**, **JPEGDEC**. Use a suitable USB-A to USB-C data cable.
 
-### Import the v10 firmware bundle
+## Publish v10.8
 
-Extract the v10 ZIP and preserve the entire Arduino sketch folder. The target directory should contain:
+The owner has a prepared public-safe archive named `JC3248_v10_8_Public.zip`. The [publishing workflow](.github/workflows/publish-v108.yml) is installed. Until the archive is committed to the repository root, the latest firmware source and SD bank are not yet present on GitHub.
+
+1. Upload the prepared ZIP, unchanged, to the root of `main` using GitHub's **Add file → Upload files**.
+2. Commit the upload. The **Publish v10.8 firmware and build** workflow verifies the exact SHA-256, extracts the approved files under `firmware/`, runs the host regression tests, commits those files to main, and attempts an Arduino compile.
+3. Check [Actions](https://github.com/longtru0ng/youtube-artwork-display/actions) for the result. If the automatic run is blocked by repository permissions, the archive can be extracted and its `firmware/` folder uploaded directly instead.
+
+Archive SHA-256: `b0a43e8b160715c90a29a7b37e4cdcb32d594ea5744653d97742b25ad96bc7ec`.
+
+After publication, the layout is:
 
 ```text
-firmware/JC3248_Music_Display_v10/
-  JC3248_Music_Display_v10.ino
-  vinyl_assets.h
-  default_art.h
-  glyphs.h
-  INTER_LICENSE.txt
-  README.txt
+firmware/
+  JC3248_Music_Display_v10_8/
+    JC3248_Music_Display_v10_8.ino
+    default_art.h
+    glyphs.h
+    vinyl_assets.h
+    touch_debounce.h
+    utf8_text.h
+    cjk_raster.h
+    INTER_LICENSE.txt
+    CJK_RASTER_LICENSE.txt
+    README.txt
+  SD_CARD/
+    cjk108.bin
+  tests/
+iOS/
+project.yml
+.github/workflows/
 ```
 
-All three headers are necessary. The original personalized bundle embeds a snowboarding photo in `default_art.h`; this repository is public, so use a nonpersonal fallback image when publishing unless the owner explicitly chooses to share the photo. Open the sketch and upload from Arduino IDE. Do not format the SD card. Keep the previous firmware for rollback.
+## Install v10.8
 
-## iPhone setup (Windows, no Mac required)
+1. Keep the existing microSD card and artwork folder; do not format it.
+2. Copy `firmware/SD_CARD/cjk108.bin` to the root of the card. The raster bank is approximately 16.8 MiB.
+3. Open the complete v10.8 Arduino sketch folder and upload using the settings above.
+4. Keep or install the v10.7 companion app from the [successful build](https://github.com/longtru0ng/youtube-artwork-display/actions/runs/46828338647). Download the `S3MusicArtwork-unsigned-IPA` artifact. The IPA is unsigned and must be signed for your own device; use the normal Apple signing process or your existing signing workflow.
+5. At your desk, reboot and use **Connect New Display** if needed. Test Chinese/Japanese titles, both display modes, and artwork cache hits.
 
-1. Open the [successful v6 build](https://github.com/longtru0ng/youtube-artwork-display/actions/runs/46738050945), or use the Actions tab to run the unsigned iPhone build again if the artifact expires.
-2. Download the `S3MusicArtwork-unsigned-IPA` artifact and extract the IPA.
-3. Install the unsigned app using Sideloadly on Windows and follow Apple's signing and Developer Mode prompts. Review the signing tool's security requirements; signing expiry depends on your account.
-4. Turn off any old ESP32 music bridge, turn on the display, and open the companion app. Use **Connect New Display** if needed.
-5. Play music and test artwork transfers and touch controls on a desk or while parked.
+The personalized original bundle retains the owner's snowboarding photo; the public variant substitutes the same generic fallback already used by the public v10 firmware. Keep your private original locally if you prefer the personal fallback.
 
-The existing XcodeGen project and hosted Intel macOS workflow are retained.
+## Diagnostics and limitations
 
-## Architecture and limitations
+Use the companion app's raw BLE benchmark and packet-size auto-tune while the display is idle. The selected size is saved per peripheral and negotiated write limit. Actual BLE throughput, MTU, PHY and connection interval depend on the iPhone. Preview latency and rendering times are reported separately.
 
-iPhone AMS → ESP32 playback metadata and commands. The iPhone app obtains artwork from the iTunes Search API (US/VN search), caches it and sends JPEG data via BLE. The ESP32 decodes images and caches them in PSRAM and microSD. No ESP32 Wi-Fi connection is required.
+The CJK bank contains 42,841 Unicode code points and 8,941 Japanese glyph alternatives, cached on demand in PSRAM. Kana selects Japanese regional shapes; Han-only Japanese strings may use shared Chinese forms. Some rare characters and emoji may appear as question marks. English/Vietnamese remain available if the SD bank is missing.
 
-Artwork matching is not guaranteed to be identical to YouTube Music. New artwork may not download when iOS suspends the companion app. Cached artwork and supported playback commands can work without the companion app running while AMS stays connected. The waveform is a playback-progress animation, not audio amplitude or a touch-to-seek control.
+Host-side raster loader, UTF-8, touch, Turbo BLE, and pixel-comparison tests passed for the prepared public archive. Full Arduino compilation is not yet verified. The v10.7 iOS build passed. Artwork matching may differ from YouTube Music; the app's internet access and iOS background execution affect updates. The progress wave is decorative, not an audio visualizer.
 
-V10's host-side rendering checks and ZIP integrity check passed during preparation; the new full Arduino build, frame rate, SD, touch and Bluetooth behavior still need hardware verification. The v6 iOS build succeeded. Use the static display option for in-car use; reserve animated modes and settings for parked or desktop use. Have any installation checked for safe mounting and unobstructed controls, visibility and airbags.
+Test at a desk or while parked. Do not operate display settings while driving.
 
-## Repository layout
+## Credits
 
-- `iOS/` — SwiftUI/CoreBluetooth companion source
-- `project.yml` — XcodeGen project specification
-- `.github/workflows/build-ios.yml` — unsigned iOS build
-- `esp32_s3_music_artwork/` — legacy BLE bridge prototype
-- `firmware/` — destination for the current Arduino release bundle
+Inter — [Inter font project](https://rsms.me/inter/), SIL Open Font License. Multilingual raster bank derived from [Noto Sans CJK](https://github.com/notofonts/noto-cjk), SIL Open Font License; attribution and license text are bundled with the sketch. Only raster data, not source font files, is included.
 
-Inter asset attribution is included in the v10 bundle as `INTER_LICENSE.txt`.
-
-## References
-
-- [Apple iTunes Search API](https://performance-partners.apple.com/search-api)
-- [GitHub-hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
-- [XcodeGen](https://github.com/yonaskolb/XcodeGen)
-- [Inter](https://rsms.me/inter/)
+[Apple iTunes Search API](https://performance-partners.apple.com/search-api) · [MusicBrainz](https://musicbrainz.org/) · [XcodeGen](https://github.com/yonaskolb/XcodeGen).
